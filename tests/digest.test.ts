@@ -13,7 +13,9 @@ describe('formatKevDigest', () => {
   });
 
   it('掲載件数と全体の分割数を考慮した事前検査で番号の桁増加を検知する', () => {
-    const entry = { id: 'a', text: 'a'.repeat(104) };
+    // 104文字にしないのは、10件では見出しの件数も1文字伸び、番号の桁を予約しなくても例外になってしまうため。
+    // 103文字なら、番号を2桁分予約した場合だけ上限を超える。
+    const entry = { id: 'a', text: 'a'.repeat(103) };
     expect(formatKevDigest([entry], 200)).toHaveLength(1);
     expect(() => formatKevDigest([entry], 200, 10)).toThrow('digest_item_too_long:a');
   });

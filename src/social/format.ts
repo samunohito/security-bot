@@ -1,7 +1,8 @@
 import type { PostIntent, Summary } from '../domain';
 import { formatHashtags } from './tags';
 
-function escapeText(text: string): string {
+/** 外部由来の文字列を1行にまとめ、MFMの記法として解釈される記号の直後にゼロ幅空白を入れて無効化する。 */
+export function escapeText(text: string): string {
   return text
     .replace(/\s+/g, ' ')
     .trim()

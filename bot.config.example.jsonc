@@ -8,7 +8,9 @@
   "publishing": {
     "mode": "nvd-high-digest",
     // 日本時間を基準とする集計間隔（秒）。既定21600 = 6時間。
-    "digestIntervalSeconds": 21600
+    "digestIntervalSeconds": 21600,
+    // NVD Highのまとめに載せる最大CVSSの下限: 7.0〜8.9。既定7.0。下限未満のHighは載せない。
+    "highDigestMinimumScore": 7.0
   },
   // 情報源の既定取得間隔（秒）: 60以上の整数。省略時900。実行は毎分のCronに従う。
   "pollIntervalSeconds": 900,

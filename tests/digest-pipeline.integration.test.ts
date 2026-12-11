@@ -106,6 +106,7 @@ function harness(
             }),
           )
       : undefined,
+    products: async () => [],
     llm: {
       async generateStructured<T>(request: { system: string; data: unknown }, schema: z.ZodType<T>) {
         if (request.system === VERIFY_SYSTEM) {

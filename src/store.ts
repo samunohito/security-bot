@@ -19,6 +19,7 @@ import {
 } from './domain';
 import type { PreparedPost } from './social/provider';
 import type { SourceCursor } from './sources/provider';
+import type { AffectedProduct } from './sources/cve-record';
 import { kevDigestCurrentSql, PublicationStore } from './publication-store';
 import { severityLevel, digestWindow, kevBatch } from './publication';
 
@@ -940,6 +941,23 @@ export class Store {
     ).first<{ revision_id: string }>();
 
     return row !== null;
+  }
+
+  /**
+   * CVEレコードから得た製品名を、版や根拠とは別に保存する。
+   * 空の結果では既存の製品名を残し、取得できた場合は前回の値を上書きする。
+   */
+  async saveProducts(cve: string, products: AffectedProduct[], now: number): Promise<void> {
+    if (!products.length) {
+      return;
+    }
+
+    const values = { products: JSON.stringify(products), fetched_at: now };
+    await this.orm
+      .insert(tables.cveProducts)
+      .values({ cve, ...values })
+      .onConflictDoUpdate({ target: tables.cveProducts.cve, set: values })
+      .run();
   }
 
   /** 根拠ハッシュが一致する要約と検証結果だけを返す。 */

@@ -20,6 +20,7 @@ import { PublishError, type PreparedPost, type SocialProvider } from './social/p
 import { describePublishFailure } from './social/diagnostics';
 import { sourceProvider } from './sources';
 import type { SourceProvider } from './sources/provider';
+import { fetchCveProducts, type AffectedProduct } from './sources/cve-record';
 import { Store, type Job, type Revision, type Delivery } from './store';
 import { digestWindow, kevBatch, severityLevel } from './publication';
 import { formatDigest, formatKevDigest } from './social/digest';
@@ -42,6 +43,8 @@ export interface Providers {
   source?: (config: SourceConfig) => SourceProvider;
   /** 投稿先設定に対応するSNSプロバイダーを生成する。 */
   social?: (target: TargetConfig) => SocialProvider;
+  /** CVE番号に対応するベンダー名と製品名を取得する。省略時はCVEレコードを取得する。 */
+  products?: (cve: string) => Promise<AffectedProduct[]>;
 }
 
 class Deferred extends Error {
@@ -341,6 +344,7 @@ export class Bot {
               );
             }
           }
+          await this.recordProducts(config, hydrated, now);
         }
       } else if (job.type === 'analyze') {
         const { revisionId } = z.object({ revisionId: z.string() }).parse(payload);
@@ -387,6 +391,24 @@ export class Bot {
         }
         console.warn(JSON.stringify({ event: 'job_held_or_deferred', id, state, reason }));
       }
+    }
+  }
+
+  private async recordProducts(source: SourceConfig, item: SourceItem, now: number) {
+    const cves = [...new Set(item.cves.filter((c) => /^CVE-\d{4}-\d{4,}$/i.test(c)).map((c) => c.toUpperCase()))];
+    const maxScore = Math.max(0, ...item.scores.map((score) => score.score));
+    const cve = cves.length === 1 ? cves[0] : undefined;
+    if (source.kind !== 'nvd' || !this.store.publications.enabled || item.rejected || maxScore < 7 || !cve) {
+      return;
+    }
+
+    // 製品名は表示の補足にすぎないため、取得失敗でジョブを再試行させて取り込み済みの版を巻き込まない。
+    try {
+      const products = await (this.providers.products ?? fetchCveProducts)(cve);
+      await this.store.saveProducts(cve, products, now);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message.slice(0, 300) : 'unknown_error';
+      console.warn(JSON.stringify({ event: 'cve_products_unavailable', cve, reason }));
     }
   }
 

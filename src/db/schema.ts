@@ -243,6 +243,12 @@ export const settings = sqliteTable('settings', {
   value: text().notNull(),
 });
 
+export const cveProducts = sqliteTable('cve_products', {
+  cve: text().primaryKey(),
+  products: text().notNull(),
+  fetched_at: integer().notNull(),
+});
+
 export const shortenedSummaries = sqliteTable('shortened_summaries', {
   delivery_id: text().primaryKey(),
   evidence_hash: text().notNull(),

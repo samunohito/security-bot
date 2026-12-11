@@ -64,6 +64,13 @@
       "when": 1795049632220,
       "tag": "0008_kev_digests",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1796964941231,
+      "tag": "0009_cve_products",
+      "breakpoints": true
     }
   ]
 }

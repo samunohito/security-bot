@@ -36,6 +36,7 @@ export async function getText(
     headers?: Record<string, string>;
     maxBytes?: number;
     allowedHosts?: string[];
+    timeoutMs?: number;
   } = {},
   fetcher: Fetcher = fetch,
 ): Promise<TextResult> {
@@ -54,7 +55,7 @@ export async function getText(
       'User-Agent': 'security-bot/0.1 (+security advisory aggregation)',
       ...options.headers,
     },
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(options.timeoutMs ?? 15000),
     redirect: 'manual',
   });
   if (response.status === 304) {

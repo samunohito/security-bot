@@ -961,6 +961,17 @@ export class Store {
       .run();
   }
 
+  /** 製品名を保存済みのCVEかを返す。空の取得結果は保存しないため、取得できたCVEだけが該当する。 */
+  async hasProducts(cve: string): Promise<boolean> {
+    const row = await this.orm
+      .select({ cve: tables.cveProducts.cve })
+      .from(tables.cveProducts)
+      .where(eq(tables.cveProducts.cve, cve))
+      .get();
+
+    return row !== undefined;
+  }
+
   /** 根拠ハッシュが一致する要約と検証結果だけを返す。 */
   async getSummary(revision: Revision): Promise<{ summary: Summary; validation: Validation } | null> {
     const row = await this.orm

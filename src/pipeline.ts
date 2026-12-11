@@ -443,7 +443,16 @@ export class Bot {
     const cves = [...new Set(item.cves.filter((c) => /^CVE-\d{4}-\d{4,}$/i.test(c)).map((c) => c.toUpperCase()))];
     const maxScore = Math.max(0, ...item.scores.map((score) => score.score));
     const cve = cves.length === 1 ? cves[0] : undefined;
-    if (source.kind !== 'nvd' || !this.store.publications.enabled || item.rejected || maxScore < 7 || !cve) {
+    // 9.0以上はまとめに載らないため、製品名を待つ意味がない。
+    if (
+      source.kind !== 'nvd' ||
+      !this.store.publications.enabled ||
+      item.rejected ||
+      maxScore < 7 ||
+      maxScore >= 9 ||
+      !cve ||
+      (await this.store.hasProducts(cve))
+    ) {
       return;
     }
 

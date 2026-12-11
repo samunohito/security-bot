@@ -115,13 +115,14 @@ it('製品名の取得より先に解析ジョブを登録する', async () => {
     return widget;
   });
 
-  await ingest(bot, { ...item, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] });
+  await ingest(bot, { ...item, exploited: true });
 
   expect(analyzeJobs).toBe(1);
 });
 
 it.each<[string, SourceItem, 'nvd-high-digest' | 'individual']>([
   ['CVSS 7.0未満', { ...item, scores: [{ score: 6.9, version: '3.1', issuer: 'nvd' }] }, 'nvd-high-digest'],
+  ['CVSS 9.0以上', { ...item, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] }, 'nvd-high-digest'],
   ['却下済み', { ...item, rejected: true }, 'nvd-high-digest'],
   ['発信方式がindividual', item, 'individual'],
 ])('%sでは製品名を取得しない', async (_, ingested, mode) => {
@@ -134,18 +135,29 @@ it.each<[string, SourceItem, 'nvd-high-digest' | 'individual']>([
   expect(await savedProducts()).toEqual([]);
 });
 
-it('製品名だけが変わっても版と根拠ハッシュを変えない', async () => {
-  const renamed: AffectedProduct[] = [{ vendor: 'Acme', product: 'Widget Pro' }];
-  const products = vi.fn<(cve: string) => Promise<AffectedProduct[]>>().mockResolvedValueOnce(widget);
-  products.mockResolvedValueOnce(renamed);
+it('製品名を保存済みのCVEは、再取り込みで取得し直さない', async () => {
+  const products = vi.fn(async () => widget);
+  const bot = harness(products);
+
+  await ingest(bot, item, 'ingest:nvd:1');
+  await ingest(bot, item, 'ingest:nvd:2');
+
+  expect(products).toHaveBeenCalledTimes(1);
+  expect(await savedProducts()).toEqual([{ cve: 'CVE-2026-1111', products: JSON.stringify(widget) }]);
+});
+
+it('製品名が後から付いても版と根拠ハッシュを変えない', async () => {
+  const products = vi.fn<(cve: string) => Promise<AffectedProduct[]>>().mockResolvedValueOnce([]);
+  products.mockResolvedValueOnce(widget);
   const bot = harness(products);
 
   await ingest(bot, item, 'ingest:nvd:1');
   const [first] = await bot.store.list('revisions');
   await ingest(bot, item, 'ingest:nvd:2');
 
+  expect(products).toHaveBeenCalledTimes(2);
   const revisions = await bot.store.list('revisions');
   expect(revisions).toHaveLength(1);
   expect(revisions[0]?.evidence_hash).toBe(first?.evidence_hash);
-  expect(await savedProducts()).toEqual([{ cve: 'CVE-2026-1111', products: JSON.stringify(renamed) }]);
+  expect(await savedProducts()).toEqual([{ cve: 'CVE-2026-1111', products: JSON.stringify(widget) }]);
 });

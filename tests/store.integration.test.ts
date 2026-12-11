@@ -278,7 +278,7 @@ describe('durable work', () => {
     expect((await store.budgetStatus(now))?.calls).toBe(1);
   });
 
-  it('同時送信を防ぎ期限切れの送信中状態をunknownに移して再送しない', async () => {
+  it('同時送信を防ぎ、送信リースの期限後は別の配信を予約できる', async () => {
     await store.syncTargets([target]);
     const [revision] = await store.ingest(item, now);
     await store.createDelivery('d1', target.id, revision!, false, now);
@@ -290,11 +290,26 @@ describe('durable work', () => {
     ]);
 
     expect([firstReservation, competingReservation].filter(Boolean)).toHaveLength(1);
-    await store.recover(now + 301000);
-    const delivery = await store.getDelivery(firstReservation ? 'd1' : 'd2');
+    const first = (firstReservation ?? competingReservation)!;
+    const nextId = first.id === 'd1' ? 'd2' : 'd1';
+    const expiresAt = first.lease_until!;
 
-    expect(delivery?.state).toBe('unknown');
-    expect(await store.reserveDelivery(delivery!.id, target, now + 400000)).toBeNull();
+    await store.recover(expiresAt - 1);
+    expect(await store.reserveDelivery(nextId, target, expiresAt - 1)).toBeNull();
+
+    await store.recover(expiresAt);
+    expect(await store.getDelivery(first.id)).toMatchObject({ state: 'unknown', error: 'sending_lease_expired' });
+    expect(await store.reserveDelivery(first.id, target, expiresAt)).toBeNull();
+    expect(await store.reserveDelivery(nextId, target, expiresAt)).toMatchObject({ state: 'sending' });
+
+    const latePost = { id: 'late', url: 'https://social.example/notes/late' };
+    await store.finishDelivery(first.id, latePost, now, first.lease_token!);
+
+    expect(await store.getDelivery(first.id)).toMatchObject({ state: 'sent', post_id: latePost.id });
+    expect((await store.list('targets'))[0]?.active_delivery).toBe(nextId);
+    expect(
+      await db.prepare("SELECT used FROM quotas WHERE target_id=? AND bucket='normal'").bind(target.id).first('used'),
+    ).toBe(2);
   });
 
   it('通常枠と緊急枠を別々に数え投稿先間で割当量を共有しない', async () => {

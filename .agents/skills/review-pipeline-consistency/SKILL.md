@@ -86,9 +86,11 @@ description: Use when changing or reviewing Security Bot's D1-backed jobs, deliv
   [MisskeyProvider](../../../src/social/misskey.ts)の送信結果の分類。
 - 外部SNSでの受理とD1記録は同一トランザクションにならない。タイムアウトや記録失敗を、確実な未送信と混同しない。
   `unknown` と確実な失敗では、再試行・枠返却・アカウント占有の扱いが異なる。
-- Store統合テストの `moves expired sending to unknown`、`reserves budgets atomically`、
+- `recover` はリースが切れた結果不明の配信による占有を解除する。配信状態・試行トークン・消費枠は結果の照合に使う。
+  古い試行の遅延成功を記録する場合も、後続の配信が確保した占有を保護する。
+- Store統合テストの「同時送信を防ぎ、送信リースの期限後は別の配信を予約できる」、`reserves budgets atomically`、
   `continues the normal quota` を確認する。緊急枠が尽きた場合に通常枠まで止めないことも対象にする。
-- Pipeline統合テストの `does not replay a possibly accepted send` と、Providerテストの
+- Pipeline統合テストの「Cronは結果不明の送信を再送せず、期限後に別の配信を開始する」と、Providerテストの
   `distinguishes definite rejection` で、アダプタから後続処理までの扱いを確認する。
 
 ## 順序を固定する検証例

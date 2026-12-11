@@ -947,16 +947,64 @@ describe('complete pipeline', () => {
     },
   );
 
-  it('受理された可能性がある送信はCronで復旧した後も再送しない', async () => {
-    const { bot, store } = harness({ failure: 'unknown' });
+  it('Cronは結果不明の送信を再送せず、期限後に別の配信を開始する', async () => {
+    const { bot: original, store } = harness();
+    const publish = vi
+      .fn()
+      .mockRejectedValueOnce(new PublishError('unknown', 'send_result_unknown'))
+      .mockResolvedValue({ id: 'second', url: 'https://social.example/notes/second' });
+    const bot = new Bot(
+      original.env,
+      { ...original.config, targets: original.config.targets.slice(0, 1) },
+      {
+        ...original.providers,
+        social: (target) => ({ ...original.providers.social!(target), publish }),
+      },
+    );
     await store.ingest(item, now);
     await bot.tick(now);
     await processAll(bot, now);
 
-    expect((await store.list('deliveries')).map((d) => d.state)).toEqual(['unknown', 'unknown']);
-    await bot.tick(now + 400000);
-    await processAll(bot, now + 400000);
-    expect(await db.prepare('SELECT COUNT(*) AS n FROM attempts').first<{ n: number }>()).toEqual({ n: 2 });
+    const [first] = await store.list('deliveries');
+    expect(first?.state).toBe('unknown');
+    const expiresAt = first!.lease_until!;
+    const secondAt = now + 60000;
+    const [secondId] = await store.ingest(
+      {
+        ...item,
+        id: '2',
+        url: 'https://jvn.jp/2',
+        cves: ['CVE-2026-2222'],
+        publishedAt: secondAt,
+        modifiedAt: secondAt,
+      },
+      secondAt,
+    );
+    const secondRevision = (await store.getRevision(secondId!))!;
+    const secondSummary = {
+      ...summary,
+      overview: { ...summary.overview, evidence: [{ ...summary.overview.evidence[0]!, id: 'jvn:2' }] },
+      impact: { ...summary.impact, evidence: [{ ...summary.impact.evidence[0]!, id: 'jvn:2' }] },
+      action: { ...summary.action, evidence: [{ ...summary.action.evidence[0]!, id: 'jvn:2' }] },
+    };
+    await store.saveSummary(secondRevision, secondSummary, { valid: true, complete: true, reasons: [] }, secondAt);
+    await bot.tick(secondAt);
+    await processAll(bot, secondAt);
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect((await store.list('deliveries')).find((delivery) => delivery.id !== first!.id)).toMatchObject({
+      state: 'ready',
+      available_at: expiresAt,
+    });
+
+    await bot.tick(expiresAt);
+    await processAll(bot, expiresAt);
+
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(await store.getDelivery(first!.id)).toMatchObject({ state: 'unknown', error: 'send_result_unknown' });
+    expect((await store.list('deliveries')).find((delivery) => delivery.id !== first!.id)).toMatchObject({
+      state: 'sent',
+      post_id: 'second',
+    });
   });
 
   it('期限切れの試行Aが古い認証エラーを返しても再試行Bを停止しない', async () => {

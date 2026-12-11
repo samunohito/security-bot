@@ -375,12 +375,19 @@ export class Store {
       .run();
   }
 
-  /** 期限切れリースを回復し、送信結果不明の配信は再送せずunknownにする。 */
+  /** 期限切れのジョブを回復し、結果不明の配信は履歴を保持して投稿先の占有を解除する。 */
   async recover(now: number) {
     await this.db.batch([
       this.statement(
-        "UPDATE deliveries SET state='unknown',error='sending_lease_expired',updated_at=? WHERE state='sending' AND lease_until<?",
+        "UPDATE deliveries SET state='unknown',error='sending_lease_expired',updated_at=? WHERE state='sending' AND lease_until<=?",
         now,
+        now,
+      ),
+      this.statement(
+        `UPDATE targets SET active_delivery=NULL WHERE active_delivery IS NOT NULL AND EXISTS(
+          SELECT 1 FROM deliveries d WHERE d.id=targets.active_delivery AND d.target_id=targets.id
+          AND d.state='unknown' AND d.lease_until<=?
+        )`,
         now,
       ),
       this.statement(
@@ -1029,7 +1036,7 @@ export class Store {
       .all();
   }
 
-  /** 投稿間隔・日次枠と既知の送信中リースから、次に予約を試せる時刻を返す。 */
+  /** 投稿間隔・日次枠と投稿先を占有する配信のリースから、次に予約を試せる時刻を返す。 */
   async nextPublicationAt(
     delivery: Pick<Delivery, 'target_id' | 'urgent'>,
     target: TargetConfig,
@@ -1058,7 +1065,8 @@ export class Store {
     }
     if (account?.active_delivery) {
       const active = await this.getDelivery(account.active_delivery);
-      next = Math.max(next, active?.state === 'sending' ? (active.lease_until ?? now + 300000) : now + 300000);
+      const leaseUntil = active?.state === 'sending' || active?.state === 'unknown' ? active.lease_until : null;
+      next = Math.max(next, leaseUntil ?? now + 300000);
     }
     if (!delivery.urgent && used('urgent') < target.urgentDailyLimit) {
       const urgent = await this.db

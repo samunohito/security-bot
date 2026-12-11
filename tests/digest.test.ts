@@ -1,5 +1,31 @@
 import { describe, expect, it } from 'vitest';
-import { formatHighDigest, type HighDigestItem } from '../src/social/digest';
+import { formatHighDigest, formatKevDigest, type HighDigestItem } from '../src/social/digest';
+
+describe('formatKevDigest', () => {
+  const footer = '出典: https://www.cisa.gov/known-exploited-vulnerabilities-catalog';
+
+  it('単独でも収まらない項目を黙って切り捨てない', () => {
+    expect(() => formatKevDigest([{ id: 'a', text: '長'.repeat(1000) }], 200)).toThrow('digest_item_too_long:a');
+  });
+
+  it('項目のない収集は投稿を作らない', () => {
+    expect(formatKevDigest([], 200)).toEqual([]);
+  });
+
+  it('掲載件数と全体の分割数を考慮した事前検査で番号の桁増加を検知する', () => {
+    const entry = { id: 'a', text: 'a'.repeat(104) };
+    expect(formatKevDigest([entry], 200)).toHaveLength(1);
+    expect(() => formatKevDigest([entry], 200, 10)).toThrow('digest_item_too_long:a');
+  });
+
+  it('上限ちょうどの項目を受け付け、1文字超過は保留対象にする', () => {
+    const entry = { id: 'a', text: '😀'.repeat(104) };
+    const expected = `CISA KEV追加 1件（悪用確認済み） (1/1)\n\n・${entry.text}\n\n${footer}`;
+    expect([...expected]).toHaveLength(200);
+    expect(formatKevDigest([entry], 200)).toEqual([{ ids: ['a'], text: expected }]);
+    expect(() => formatKevDigest([{ ...entry, text: `${entry.text}超` }], 200)).toThrow('digest_item_too_long:a');
+  });
+});
 
 describe('formatHighDigest', () => {
   const window = { start: Date.parse('2026-12-09T21:00:00Z'), end: Date.parse('2026-12-10T03:00:00Z') };

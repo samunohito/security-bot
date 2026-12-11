@@ -195,14 +195,15 @@ export class Store {
   }
 
   /**
-   * 投稿、緊急の版の解析、Criticalの版の解析、その他の順にOutboxジョブを取得する。
+   * 投稿、収集・取り込み、緊急の版の解析、Criticalの版の解析、その他の解析の順にOutboxジョブを取得する。
    * 同じ優先度では実行可能時刻順に並べる。
    */
   async outbox(now: number, limit = 20): Promise<Job[]> {
     // 同じ版IDのまま優先度が変わるため、登録時に順位を保存せず配送時に版を参照する。
-    const analysisRank = sql`COALESCE((SELECT 1+r.priority FROM revisions r
+    // 解析を収集・取り込みより前に置くと、緊急・Criticalの滞留中に新しい緊急情報を取り込めなくなる。
+    const analysisRank = sql`COALESCE((SELECT 2+r.priority FROM revisions r
       WHERE r.id=json_extract(CASE WHEN json_valid(${tables.jobs.payload}) THEN ${tables.jobs.payload} ELSE '{}' END,'$.revisionId')
-      AND r.priority<=1),3)`;
+      AND r.priority<=1),4)`;
 
     return this.orm
       .select()
@@ -215,7 +216,7 @@ export class Store {
         ),
       )
       .orderBy(
-        sql`CASE ${tables.jobs.type} WHEN 'publish' THEN 0 WHEN 'analyze' THEN ${analysisRank} ELSE 3 END`,
+        sql`CASE ${tables.jobs.type} WHEN 'publish' THEN 0 WHEN 'analyze' THEN ${analysisRank} ELSE 1 END`,
         asc(tables.jobs.available_at),
       )
       .limit(limit)

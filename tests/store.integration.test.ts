@@ -72,7 +72,7 @@ describe('durable work', () => {
     return { high: high!, critical: critical!, urgent: urgent! };
   }
 
-  it('緊急・Criticalの解析を、ほかの解析と収集より先に配送する', async () => {
+  it('収集を滞らせず、解析は緊急・Critical・その他の順に配送する', async () => {
     const { high, critical, urgent } = await ingestPriorityRevisions();
     await store.enqueue('collect', 'collect', { sourceId: 'jvn' }, now - 3000, now - 3000);
     await store.enqueue('other', 'analyze', { revisionId: high }, now - 2000, now - 2000);
@@ -82,9 +82,9 @@ describe('durable work', () => {
 
     expect((await store.outbox(now)).map((job) => job.id)).toEqual([
       'publish',
+      'collect',
       'urgent',
       'critical',
-      'collect',
       'other',
     ]);
   });

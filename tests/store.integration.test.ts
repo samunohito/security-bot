@@ -396,6 +396,67 @@ describe('durable work', () => {
     expect(await store.reserveDelivery('urgent', target, now)).not.toBeNull();
   });
 
+  async function createHighAndLaterCritical() {
+    const revisions = await ingestPriorityRevisions();
+    await store.syncTargets([target, { ...target, id: 'other' }]);
+    await store.createDelivery('d-high', target.id, revisions.high, false, now - 1000);
+    await store.createDelivery('d-critical', target.id, revisions.critical, false, now);
+
+    return revisions;
+  }
+
+  it('通常枠では、Criticalの個別配信をそれ以外の通常配信より先に予約する', async () => {
+    await createHighAndLaterCritical();
+
+    expect((await store.dueDeliveries(now)).map((d) => d.id)).toEqual(['d-critical', 'd-high']);
+    expect(await store.reserveDelivery('d-high', target, now)).toBeNull();
+    expect(await store.reserveDelivery('d-critical', target, now)).not.toBeNull();
+  });
+
+  it('Criticalを待つ通常配信は、投稿間隔ぶん先まで再試行しない', async () => {
+    await createHighAndLaterCritical();
+
+    expect(await store.nextPublicationAt((await store.getDelivery('d-high'))!, target, now)).toBe(
+      now + target.normalIntervalSeconds * 1000,
+    );
+  });
+
+  it('送信可能なCriticalがなくなると、待っていた通常配信を予約できる', async () => {
+    await createHighAndLaterCritical();
+    const critical = (await store.reserveDelivery('d-critical', target, now))!;
+    await store.finishDelivery(
+      'd-critical',
+      { id: 'critical', url: 'https://social.example/notes/critical' },
+      now,
+      critical.lease_token!,
+    );
+
+    expect(await store.reserveDelivery('d-high', target, now + target.normalIntervalSeconds * 1000)).not.toBeNull();
+  });
+
+  it('緊急の配信は通常枠のCriticalより先に予約する', async () => {
+    const { urgent } = await createHighAndLaterCritical();
+    await store.createDelivery('d-urgent', target.id, urgent, true, now);
+
+    expect(await store.reserveDelivery('d-critical', target, now)).toBeNull();
+    expect(await store.reserveDelivery('d-urgent', target, now)).not.toBeNull();
+  });
+
+  it('送信可能時刻に達していないCriticalは、ほかの通常配信を止めない', async () => {
+    await createHighAndLaterCritical();
+    await store.deferDelivery('d-critical', now + 600000, now);
+
+    expect(await store.reserveDelivery('d-high', target, now)).not.toBeNull();
+  });
+
+  it('別の投稿先のCriticalは、この投稿先の通常配信を止めない', async () => {
+    const { critical } = await createHighAndLaterCritical();
+    await store.staleDelivery('d-critical', 'test', now);
+    await store.createDelivery('d-other-critical', 'other', critical, false, now);
+
+    expect(await store.reserveDelivery('d-high', target, now)).not.toBeNull();
+  });
+
   it('独立した緊急枠を使い切った後も通常枠で配信を続ける', async () => {
     const t = { ...target, urgentDailyLimit: 1 };
     await store.syncTargets([t]);

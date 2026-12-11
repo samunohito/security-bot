@@ -30,6 +30,10 @@ const eventCutoffQuery = "COALESCE((SELECT CAST(value AS INTEGER) FROM settings 
 const eventTimeQuery = (alias: string) =>
   `COALESCE((SELECT CASE WHEN o.nvd_only=1 AND COALESCE(json_extract(${alias}.snapshot,'$.rejected'),0)=0 THEN MAX(COALESCE(o.exploited_at,0),COALESCE(CASE WHEN o.current_level=3 THEN o.critical_at ELSE o.high_at END,0),COALESCE(json_extract(${alias}.snapshot,'$.eventAt'),${alias}.event_at)) END FROM publication_observations o WHERE o.threat_key=${alias}.threat_key),json_extract(${alias}.snapshot,'$.eventAt'),${alias}.event_at)`;
 
+// 通常枠で先に送るCriticalの個別配信。予約・候補の並び・再試行時刻で同じ定義を使い、判定のずれで順序を崩さない。
+const leadingCriticalQuery = (alias: string, now: string) =>
+  `(${alias}.mode='individual' AND ${alias}.urgent=0 AND ${alias}.state='ready' AND ${alias}.available_at<=${now} AND EXISTS(SELECT 1 FROM revisions lcr WHERE lcr.id=${alias}.revision_id AND lcr.priority=1))`;
+
 type ListedRows = {
   summaries: {
     revisionId: string;
@@ -1051,14 +1055,21 @@ export class Store {
           AND json_extract(j.payload,'$.deliveryId')=${tables.deliveries.id})`,
         ),
       )
-      .orderBy(desc(tables.deliveries.urgent), asc(tables.deliveries.created_at))
+      .orderBy(
+        // Drizzleのsqlへ生のSQL断片を埋め込むとプレースホルダーを束縛できないため、数値の時刻をリテラルで渡す。
+        sql`CASE WHEN ${tables.deliveries.urgent}=1 THEN 0 WHEN ${sql.raw(leadingCriticalQuery('deliveries', String(now)))} THEN 1 ELSE 2 END`,
+        asc(tables.deliveries.created_at),
+      )
       .limit(50)
       .all();
   }
 
-  /** 投稿間隔・日次枠と投稿先を占有する配信のリースから、次に予約を試せる時刻を返す。 */
+  /**
+   * 投稿間隔・日次枠と投稿先を占有する配信のリースから、次に予約を試せる時刻を返す。
+   * `mode`・`revision_id` を渡すと、通常枠で先に送るCriticalの個別配信かどうかも判定に使う。
+   */
   async nextPublicationAt(
-    delivery: Pick<Delivery, 'target_id' | 'urgent'>,
+    delivery: Pick<Delivery, 'target_id' | 'urgent'> & Partial<Pick<Delivery, 'id' | 'mode' | 'revision_id'>>,
     target: TargetConfig,
     now: number,
   ): Promise<number> {
@@ -1097,6 +1108,20 @@ export class Store {
         .first();
       if (urgent && account?.last_urgent_at != null) {
         next = Math.max(next, account.last_urgent_at + target.urgentIntervalSeconds * 1000);
+      }
+    }
+    if (!delivery.urgent) {
+      const waitingCritical = await this.db
+        .prepare(
+          `SELECT 1 FROM deliveries c WHERE c.target_id=? AND c.id IS NOT ? AND ${leadingCriticalQuery('c', '?')}
+          AND NOT (COALESCE(?,'')='individual' AND EXISTS(SELECT 1 FROM revisions own WHERE own.id=? AND own.priority=1))
+          LIMIT 1`,
+        )
+        .bind(delivery.target_id, delivery.id ?? null, now, delivery.mode ?? null, delivery.revision_id ?? null)
+        .first();
+      // Criticalの送信後は通常枠の投稿間隔が空くまで送れないため、それより前に再試行しても予約できない。
+      if (waitingCritical) {
+        next = Math.max(next, now + target.normalIntervalSeconds * 1000);
       }
     }
 
@@ -1234,7 +1259,7 @@ export class Store {
         `UPDATE deliveries SET state='sending',lease_token=?,lease_until=?,reserved_day=?,updated_at=?,prepared=COALESCE(?,prepared) WHERE id=? AND target_id=? AND state='ready' AND available_at<=? AND NOT EXISTS(SELECT 1 FROM revisions cr WHERE cr.id=deliveries.revision_id AND COALESCE(deliveries.event_at,${eventTimeQuery('cr')})<${eventCutoffQuery}) AND (deliveries.mode<>'digest' OR (deliveries.event_at>=${eventCutoffQuery}
           AND CASE WHEN deliveries.kev_batch IS NOT NULL THEN (${kevDigestCurrentSql('?')})
           ELSE (EXISTS(SELECT 1 FROM delivery_items i WHERE i.delivery_id=deliveries.id) AND NOT EXISTS(SELECT 1 FROM delivery_items i LEFT JOIN threats t ON t.key=i.threat_key LEFT JOIN revisions r ON r.id=t.revision_id LEFT JOIN publication_observations o ON o.threat_key=i.threat_key LEFT JOIN summaries s ON s.revision_id=r.id WHERE i.delivery_id=deliveries.id AND (r.id IS NULL OR r.id<>i.revision_id OR r.evidence_hash<>i.evidence_hash OR r.urgent=1 OR json_extract(r.snapshot,'$.rejected')=1 OR COALESCE(o.nvd_only,0)<>1 OR o.high_at IS NULL OR o.high_at<>i.event_at OR s.evidence_hash IS NULL OR s.evidence_hash<>i.evidence_hash OR i.summary_json IS NULL OR s.summary<>i.summary_json OR COALESCE(json_extract(s.validation,'$.valid'),0)<>1 OR (?=1 AND COALESCE(json_extract(s.validation,'$.complete'),0)<>1) OR (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores')) NOT BETWEEN 7 AND 8.999999 OR EXISTS(SELECT 1 FROM delivery_items other JOIN deliveries od ON od.id=other.delivery_id WHERE other.threat_key=i.threat_key AND other.level>=2 AND od.target_id=deliveries.target_id AND od.id<>deliveries.id AND od.state IN ('sent','sending','unknown')))))
-          END)) AND (? IS NULL OR EXISTS(SELECT 1 FROM revisions r JOIN threats t ON t.revision_id=r.id WHERE r.id=deliveries.revision_id AND r.evidence_hash=?)) AND (urgent=1 OR NOT EXISTS(SELECT 1 FROM deliveries u WHERE u.target_id=deliveries.target_id AND u.urgent=1 AND u.state='ready' AND u.available_at<=? AND EXISTS(SELECT 1 FROM quotas uq WHERE uq.target_id=u.target_id AND uq.day=? AND uq.bucket='urgent' AND uq.used<?))) AND EXISTS(SELECT 1 FROM targets t WHERE t.id=? AND t.paused=0 AND t.active_delivery IS NULL AND (t.last_attempt_at IS NULL OR t.last_attempt_at<=?) AND (CASE WHEN deliveries.urgent=1 THEN t.last_urgent_at ELSE t.last_normal_at END IS NULL OR CASE WHEN deliveries.urgent=1 THEN t.last_urgent_at ELSE t.last_normal_at END<=? - CASE WHEN deliveries.urgent=1 THEN ? ELSE ? END)) AND EXISTS(SELECT 1 FROM quotas q WHERE q.target_id=? AND q.day=? AND q.bucket=CASE WHEN deliveries.urgent=1 THEN 'urgent' ELSE 'normal' END AND q.used<CASE WHEN deliveries.urgent=1 THEN ? ELSE ? END)`,
+          END)) AND (? IS NULL OR EXISTS(SELECT 1 FROM revisions r JOIN threats t ON t.revision_id=r.id WHERE r.id=deliveries.revision_id AND r.evidence_hash=?)) AND (urgent=1 OR NOT EXISTS(SELECT 1 FROM deliveries u WHERE u.target_id=deliveries.target_id AND u.urgent=1 AND u.state='ready' AND u.available_at<=? AND EXISTS(SELECT 1 FROM quotas uq WHERE uq.target_id=u.target_id AND uq.day=? AND uq.bucket='urgent' AND uq.used<?))) AND (deliveries.urgent=1 OR ${leadingCriticalQuery('deliveries', '?')} OR NOT EXISTS(SELECT 1 FROM deliveries c WHERE c.target_id=deliveries.target_id AND c.id<>deliveries.id AND ${leadingCriticalQuery('c', '?')})) AND EXISTS(SELECT 1 FROM targets t WHERE t.id=? AND t.paused=0 AND t.active_delivery IS NULL AND (t.last_attempt_at IS NULL OR t.last_attempt_at<=?) AND (CASE WHEN deliveries.urgent=1 THEN t.last_urgent_at ELSE t.last_normal_at END IS NULL OR CASE WHEN deliveries.urgent=1 THEN t.last_urgent_at ELSE t.last_normal_at END<=? - CASE WHEN deliveries.urgent=1 THEN ? ELSE ? END)) AND EXISTS(SELECT 1 FROM quotas q WHERE q.target_id=? AND q.day=? AND q.bucket=CASE WHEN deliveries.urgent=1 THEN 'urgent' ELSE 'normal' END AND q.used<CASE WHEN deliveries.urgent=1 THEN ? ELSE ? END)`,
         token,
         now + 300000,
         day,
@@ -1250,6 +1275,8 @@ export class Store {
         now,
         day,
         target.urgentDailyLimit,
+        now,
+        now,
         target.id,
         now - target.minimumIntervalSeconds * 1000,
         now,

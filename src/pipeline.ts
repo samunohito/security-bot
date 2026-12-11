@@ -737,7 +737,10 @@ export class Bot {
     }
 
     if (revision.evidence_hash.startsWith('updating:')) {
-      throw new Deferred(now + 60000, 'evidence_updating');
+      // 予約前に送れないと分かった配信を送信可能のまま残すと、通常枠で先に送るCriticalとして後続の配信を止め続ける。
+      const until = now + 60000;
+      await this.store.deferDelivery(id, until, now);
+      throw new Deferred(until, 'evidence_updating');
     }
 
     const decision = await this.store.publications.decision(revision, target.id);
@@ -760,7 +763,9 @@ export class Bot {
         await this.store.holdDelivery(id, 'summary_analysis_held', now);
         return;
       }
-      throw new Deferred(Math.max(now + 60000, analysis?.available_at ?? now), 'summary_not_current');
+      const until = Math.max(now + 60000, analysis?.available_at ?? now);
+      await this.store.deferDelivery(id, until, now);
+      throw new Deferred(until, 'summary_not_current');
     }
     if (!cached.validation.valid || (target.qualityGate.enabled && !cached.validation.complete)) {
       await this.store.holdDelivery(id, 'quality_gate', now);
@@ -792,6 +797,7 @@ export class Bot {
       );
     } catch (error) {
       if (error instanceof Deferred) {
+        await this.store.deferDelivery(id, error.until, now);
         throw error;
       }
       await this.store.holdDelivery(id, error instanceof Error ? error.message : 'format_error', now);

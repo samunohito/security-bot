@@ -423,6 +423,61 @@ it('Highは6時間の区切りまで待ち、掲載後のCriticalを個別通知
   expect(sent[1]).toContain('\n\n対策: 2.0へ更新\n\n');
   expect(sent[1]).toContain('https://social.example/notes/1');
 });
+it('Highのまとめより後から作成されたCriticalの個別投稿を先に送る', async () => {
+  const { bot, sent } = harness();
+  await bot.store.ingest(item, now);
+  await bot.tick(now);
+  await drain(bot, now);
+  await bot.store.ingest(
+    { ...item, id: '2', cves: ['CVE-2026-2222'], scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] },
+    boundary - 60000,
+  );
+  await bot.tick(boundary);
+  for (const job of (await bot.store.list('jobs')).filter((job) => job.type === 'analyze' && job.state === 'pending')) {
+    await bot.runJob(job.id, boundary);
+  }
+  const deliveries = await bot.store.list('deliveries');
+  expect(deliveries.map((delivery) => `${delivery.mode}:${delivery.state}`).sort()).toEqual([
+    'digest:ready',
+    'individual:ready',
+  ]);
+  const highDigest = deliveries.find((delivery) => delivery.mode === 'digest')!;
+  await bot.runJob(`publish:${highDigest.id}:${highDigest.available_at}`, boundary);
+  await drain(bot, boundary);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('[Critical]');
+  await bot.tick(boundary + 60000);
+  await drain(bot, boundary + 60000);
+  expect(sent).toHaveLength(2);
+  expect(sent[1]).toContain('NVD Highまとめ');
+});
+it('要約待ちで今は送れないCriticalの配信は、ほかの通常配信を止めない', async () => {
+  const { bot } = harness();
+  await bot.store.ingest(item, now);
+  await bot.store.ingest(
+    { ...item, id: '2', cves: ['CVE-2026-2222'], scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] },
+    now,
+  );
+  await bot.tick(now);
+  for (const job of (await bot.store.list('jobs')).filter((job) => job.type === 'analyze')) {
+    await bot.runJob(job.id, now);
+  }
+  await bot.tick(boundary);
+  const deliveries = await bot.store.list('deliveries');
+  const critical = deliveries.find((delivery) => delivery.mode === 'individual')!;
+  const highDigest = deliveries.find((delivery) => delivery.mode === 'digest')!;
+  expect([critical.state, highDigest.state]).toEqual(['ready', 'ready']);
+  await db.prepare('DELETE FROM summaries WHERE revision_id=?').bind(critical.revision_id).run();
+
+  await bot.runJob(`publish:${critical.id}:${now}`, boundary);
+
+  expect(await bot.store.getJob(`publish:${critical.id}:${now}`)).toMatchObject({
+    state: 'deferred',
+    error: 'summary_not_current',
+  });
+  expect((await bot.store.getDelivery(critical.id))!.available_at).toBeGreaterThan(boundary);
+  expect(await bot.store.reserveDelivery(highDigest.id, bot.config.targets[0]!, boundary)).not.toBeNull();
+});
 it.each([
   { maxCharacters: 400, expectedCounts: [2, 2, 2] },
   { maxCharacters: 2000, expectedCounts: [6] },

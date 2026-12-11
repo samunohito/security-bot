@@ -255,3 +255,11 @@ export const shortenedSummaries = sqliteTable('shortened_summaries', {
   summary: text().notNull(),
   validation: text().notNull(),
 });
+
+export const monitorAlerts = sqliteTable('monitor_alerts', {
+  key: text().primaryKey(),
+  kind: text().$type<'state' | 'event'>().notNull(),
+  label: text().notNull(),
+  first_at: integer().notNull(),
+  notified_at: integer().notNull(),
+});

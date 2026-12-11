@@ -27,6 +27,33 @@ describe('configuration', () => {
   it.each([6.9, 9])('High帯の外にある下限スコア%sを拒否する', (highDigestMinimumScore) => {
     expect(() => loadConfig({ publishing: { highDigestMinimumScore } })).toThrow();
   });
+  it('監視は省略時に既定のしきい値を使い、Webhookの送信先を持たない', () => {
+    expect(loadConfig().monitoring).toEqual({
+      format: 'discord',
+      urgentStallSeconds: 1800,
+      normalStallSeconds: 21600,
+      backlogCount: 100,
+      urgentAnalysisSeconds: 1800,
+      sourceStaleIntervals: 6,
+      sourceStaleMinimumSeconds: 10800,
+      renotifySeconds: 86400,
+    });
+    expect(
+      loadConfig({ monitoring: { webhookSecret: 'MONITOR_WEBHOOK_URL', format: 'slack', backlogCount: 5 } }).monitoring,
+    ).toMatchObject({ webhookSecret: 'MONITOR_WEBHOOK_URL', format: 'slack', backlogCount: 5, renotifySeconds: 86400 });
+  });
+
+  it.each([
+    { webhookSecret: 'https://x' },
+    { webhookSecret: 'monitor_webhook_url' },
+    { format: 'teams' },
+    { urgentStallSeconds: 59 },
+    { backlogCount: 0 },
+    { sourceStaleIntervals: 0 },
+  ])('監視の不正な設定を拒否する: %j', (monitoring) => {
+    expect(() => loadConfig({ monitoring })).toThrow();
+  });
+
   it('FakeのLLMと投稿先を実サービス用のモデル・接続先・Secretなしで検証する', () => {
     const config = loadConfig({ llm: { provider: 'fake' }, targets: [{ id: 'local', provider: 'fake' }] });
     expect(config.llm.provider).toBe('fake');

@@ -10,6 +10,7 @@ import {
   type Validation,
 } from './domain';
 import { HttpError } from './http';
+import { Monitor, type WebhookSender } from './monitor';
 import { SHORTEN_SYSTEM, SUMMARY_SYSTEM, VERIFY_SYSTEM } from './llm/prompts';
 import type { AiBinding, LlmProvider, LlmRequest } from './llm/provider';
 import { createLlmProvider } from './llm';
@@ -45,6 +46,8 @@ export interface Providers {
   social?: (target: TargetConfig) => SocialProvider;
   /** CVE番号に対応するベンダー名と製品名を取得する。省略時はCVEレコードを取得する。 */
   products?: (cve: string) => Promise<AffectedProduct[]>;
+  /** 自己監視の通知をWebhookへ送る。省略時はWebhook URLへJSONをPOSTする。 */
+  notify?: WebhookSender;
 }
 
 class Deferred extends Error {
@@ -158,6 +161,13 @@ export class Bot {
 
     await this.flush(now);
     await this.store.cleanup(now, this.config.retentionDays);
+
+    // 監視は通知だけを担うため、想定外の例外でも収集・解析・投稿の定期処理を失敗扱いにしない。
+    try {
+      await new Monitor(this.env.DB, this.config, this.env, this.providers.notify).run(now);
+    } catch {
+      console.warn(JSON.stringify({ event: 'monitor_failed' }));
+    }
   }
 
   /** OutboxのジョブをQueuesへ送り、送信結果を記録する。 */

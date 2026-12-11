@@ -90,6 +90,8 @@ pnpm wrangler secret put ADMIN_TOKEN
 pnpm wrangler secret put MISSKEY_TOKEN
 # NVDのAPIキーを使う場合
 pnpm wrangler secret put NVD_API_KEY
+# 自己監視の通知を受け取る場合（DiscordまたはSlackのWebhook URL）
+pnpm wrangler secret put MONITOR_WEBHOOK_URL
 ```
 
 ### DBスキーマとマイグレーション
@@ -240,6 +242,27 @@ NVDは通常50件ずつ取得し、応答が1MBを超えた場合は件数を半
 1件でも1MBを超える場合は、項目を飛ばさず `resource_limit: response too large` で収集を保留します。
 サイズ超過で既に保留されたジョブは、修正版の反映後に `list sources` の `active_job` を確認し、
 `show jobs JOB_ID` で状態・エラーを確認してから `retry-job JOB_ID` を実行すると、保存済みカーソルから再開できます。
+
+### 自己監視
+
+定期実行の最後に、送信停止・送信待ちの滞留・投稿先の停止・緊急の解析の滞留・収集の停止・AI予算の枯渇・結果不明の配信を
+点検し、該当があればDiscordまたはSlackのWebhookへ1通にまとめて通知します。Webhook URLはSecretに登録し、
+設定には `monitoring.webhookSecret` でSecret名だけを書きます。Secretが未登録なら何も送りません。
+
+```sh
+pnpm wrangler secret put MONITOR_WEBHOOK_URL
+```
+
+```json
+{
+  "monitoring": { "webhookSecret": "MONITOR_WEBHOOK_URL", "format": "discord" }
+}
+```
+
+しきい値（既定は緊急の送信停止30分、通常の送信停止6時間、滞留100件、緊急の解析30分、収集は取得間隔の6倍と3時間の長いほう、
+再通知24時間）は `monitoring` の各項目で変更できます。項目は[`bot.config.example.jsonc`](bot.config.example.jsonc)を、
+条件・通知の回数・本文の制限は[自己監視とWebhook通知](docs/specs/monitoring.md)を参照してください。
+`dryRun: true` の間は配信に関する条件を点検しません。Webhookの失敗は警告ログに残し、定期実行は止めません。
 
 ### 正確性とunsafe版
 

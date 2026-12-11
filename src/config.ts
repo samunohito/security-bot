@@ -7,6 +7,10 @@ const positive = z.number().positive();
 
 const httpsUrl = z.url().refine((s) => new URL(s).protocol === 'https:', 'HTTPS required');
 
+const secretName = z.string().regex(/^[A-Z][A-Z0-9_]*$/);
+
+const atLeastOne = z.number().int().min(1);
+
 const sourceSchema = z.object({
   id: z.string().regex(/^[a-z0-9_-]+$/),
   kind: z.enum(['rss', 'kev', 'nvd']),
@@ -42,7 +46,7 @@ const targetSchema = z.preprocess(
     targetCommonSchema.extend({
       provider: z.literal('misskey'),
       baseUrl: httpsUrl,
-      tokenSecret: z.string().regex(/^[A-Z][A-Z0-9_]*$/),
+      tokenSecret: secretName,
     }),
     targetCommonSchema.extend({
       provider: z.literal('fake'),
@@ -90,6 +94,20 @@ export const configSchema = z.object({
     inputNeuronsPerMillion: positive,
     outputNeuronsPerMillion: positive,
   }),
+  monitoring: z
+    .object({
+      webhookSecret: secretName.optional(),
+      format: z.enum(['discord', 'slack']).default('discord'),
+      urgentStallSeconds: interval.default(1800),
+      normalStallSeconds: interval.default(21600),
+      backlogCount: atLeastOne.default(100),
+      urgentAnalysisSeconds: interval.default(1800),
+      sourceStaleIntervals: atLeastOne.default(6),
+      sourceStaleMinimumSeconds: interval.default(10800),
+      renotifySeconds: interval.default(86400),
+    })
+    // defaultは既定値を検証せずそのまま返すため、項目ごとの既定値を通すprefaultを使う。
+    .prefault({}),
   freshnessSeconds: positive,
   initialLookbackSeconds: positive,
   retentionDays: z.number().int().positive(),
@@ -203,6 +221,7 @@ export function loadConfig(input: unknown = {}, env: Environment = {}): Config {
       provider: llmProvider,
       model,
     },
+    monitoring: raw.monitoring,
     freshnessSeconds: raw.freshnessSeconds ?? 259200,
     initialLookbackSeconds: raw.initialLookbackSeconds ?? 86400,
     retentionDays: raw.retentionDays ?? 90,

@@ -1778,3 +1778,44 @@ describe('management boundary', () => {
     expect(await db.prepare('SELECT COUNT(*) AS n FROM attempts').first<{ n: number }>()).toEqual({ n: 0 });
   });
 });
+
+describe('self monitoring', () => {
+  it('監視の通知が失敗しても、定期実行は失敗しない', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let notified = 0;
+    const config = loadConfig({
+      dryRun: false,
+      sources: [],
+      targets: [{ id: 'main', enabled: true, baseUrl: 'https://social.example', tokenSecret: 'TOKEN' }],
+      monitoring: { webhookSecret: 'MONITOR_WEBHOOK_URL' },
+    });
+    const bot = new Bot(
+      { DB: db, JOBS: { async send() {} }, MONITOR_WEBHOOK_URL: 'https://hooks.example/abc-secret' },
+      config,
+      {
+        notify: async () => {
+          notified += 1;
+          throw new Error('webhook_down');
+        },
+      },
+    );
+    await db
+      .prepare('INSERT INTO targets(id,last_urgent_at) VALUES(?,?)')
+      .bind('main', now - 2 * 3600000)
+      .run();
+    await db
+      .prepare(
+        "INSERT INTO deliveries(id,target_id,revision_id,urgent,state,available_at,created_at,updated_at) VALUES('stalled','main','stalled',1,'ready',?,?,?)",
+      )
+      .bind(now + 600000, now - 31 * 60000, now - 31 * 60000)
+      .run();
+
+    try {
+      await expect(bot.tick(now)).resolves.toBeUndefined();
+      expect(notified).toBe(1);
+      expect(await db.prepare("SELECT state FROM deliveries WHERE id='stalled'").first('state')).toBe('ready');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});

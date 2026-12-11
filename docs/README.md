@@ -69,6 +69,7 @@
 
 - [個別投稿とまとめ投稿](specs/publishing-policy.md)：KEVの緊急まとめ、NVDの掲載条件・昇格・6時間の集計、既存DBへの導入。
 - [投稿本文とハッシュタグ](specs/post-format.md)：投稿の構成、対策の表示条件、分類と選定基準、旧要約の扱い。
+- [自己監視とWebhook通知](specs/monitoring.md)：送信停止・滞留・収集停止などの条件、通知の回数、本文の制限、失敗時の扱い。
 
 導入・運用方法はルートの [`README.md`](../README.md) を参照してください。
 

@@ -127,8 +127,17 @@ export class Bot {
     );
   }
 
-  /** 定期実行として状態を同期し、作業をキューへ送る。 */
+  /** 定期実行として状態を同期し、作業をキューへ送ったあと、自己監視の点検と通知を行う。 */
   async tick(now = Date.now()) {
+    // 途中の処理が毎回失敗する状態こそ通知が必要なため、監視は失敗時もfinallyで実行し、元の例外はそのまま返す。
+    try {
+      await this.schedule(now);
+    } finally {
+      await this.monitor(now);
+    }
+  }
+
+  private async schedule(now: number) {
     await this.store.bootstrapTime(now);
     await this.store.publications.initialize(now);
     await this.store.recover(now);
@@ -161,8 +170,10 @@ export class Bot {
 
     await this.flush(now);
     await this.store.cleanup(now, this.config.retentionDays);
+  }
 
-    // 監視は通知だけを担うため、想定外の例外でも収集・解析・投稿の定期処理を失敗扱いにしない。
+  private async monitor(now: number) {
+    // 監視は通知だけを担うため、その例外で成功した定期実行を失敗にせず、失敗した定期実行の例外も置き換えない。
     try {
       await new Monitor(this.env.DB, this.config, this.env, this.providers.notify).run(now);
     } catch {

@@ -86,6 +86,7 @@ beforeEach(async () => {
       'quotas',
       'budget_reservations',
       'budgets',
+      'monitor_alerts',
     ].map((t) => db.prepare(`DELETE FROM ${t}`)),
   );
 });
@@ -1780,25 +1781,22 @@ describe('management boundary', () => {
 });
 
 describe('self monitoring', () => {
-  it('監視の通知が失敗しても、定期実行は失敗しない', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    let notified = 0;
+  function monitoredBot(notify: () => Promise<void>) {
     const config = loadConfig({
       dryRun: false,
       sources: [],
       targets: [{ id: 'main', enabled: true, baseUrl: 'https://social.example', tokenSecret: 'TOKEN' }],
       monitoring: { webhookSecret: 'MONITOR_WEBHOOK_URL' },
     });
-    const bot = new Bot(
+
+    return new Bot(
       { DB: db, JOBS: { async send() {} }, MONITOR_WEBHOOK_URL: 'https://hooks.example/abc-secret' },
       config,
-      {
-        notify: async () => {
-          notified += 1;
-          throw new Error('webhook_down');
-        },
-      },
+      { notify },
     );
+  }
+
+  async function putUrgentStall() {
     await db
       .prepare('INSERT INTO targets(id,last_urgent_at) VALUES(?,?)')
       .bind('main', now - 2 * 3600000)
@@ -1809,11 +1807,53 @@ describe('self monitoring', () => {
       )
       .bind(now + 600000, now - 31 * 60000, now - 31 * 60000)
       .run();
+  }
+
+  it('監視の通知が失敗しても、定期実行は失敗しない', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let notified = 0;
+    const bot = monitoredBot(async () => {
+      notified += 1;
+      throw new Error('webhook_down');
+    });
+    await putUrgentStall();
 
     try {
       await expect(bot.tick(now)).resolves.toBeUndefined();
       expect(notified).toBe(1);
       expect(await db.prepare("SELECT state FROM deliveries WHERE id='stalled'").first('state')).toBe('ready');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('定期実行の途中で失敗しても監視は通知し、元の例外を返す', async () => {
+    let notified = 0;
+    const bot = monitoredBot(async () => {
+      notified += 1;
+    });
+    const failure = new Error('recover_failed');
+    vi.spyOn(bot.store, 'recover').mockRejectedValue(failure);
+    await putUrgentStall();
+
+    await expect(bot.tick(now)).rejects.toBe(failure);
+    expect(notified).toBe(1);
+  });
+
+  it('定期実行の途中の失敗と監視の通知の失敗が重なっても、定期実行の元の例外を返す', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let notified = 0;
+    const bot = monitoredBot(async () => {
+      notified += 1;
+      throw new Error('webhook_down');
+    });
+    const failure = new Error('recover_failed');
+    vi.spyOn(bot.store, 'recover').mockRejectedValue(failure);
+    await putUrgentStall();
+
+    try {
+      await expect(bot.tick(now)).rejects.toBe(failure);
+      expect(notified).toBe(1);
     } finally {
       warn.mockRestore();
     }

@@ -1,7 +1,7 @@
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1';
 import * as tables from './db/schema';
 import type { Config, Environment } from './config';
-import { utcDay } from './domain';
+import { publicationDay, utcDay } from './domain';
 import type { Fetcher } from './http';
 
 export interface MonitorFinding {
@@ -21,6 +21,8 @@ const MESSAGE_LIMIT = 1900;
 const UNKNOWN_WINDOW_MS = 86400000;
 const EVENT_RETENTION_MS = 7 * 86400000;
 const WEBHOOK_TIMEOUT_MS = 5000;
+const JST_OFFSET_MS = 9 * 3600000;
+const DAY_MS = 86400000;
 
 class WebhookError extends Error {
   constructor(reason: 'timeout' | 'redirect' | 'network' | `http_${number}`) {
@@ -227,6 +229,10 @@ export class Monitor {
       )
       .bind(targetIds, urgentBefore, urgentBefore, normalBefore, normalBefore)
       .all<{ target: string; urgent: number; count: number; oldest: number; lastSuccess: number | null }>();
+    const normalStalled = stalls.results.filter((row) => !row.urgent).map((row) => row.target);
+    const waitingForQuota = normalStalled.length
+      ? await this.waitingForNormalQuota(normalStalled, normalBefore, now)
+      : new Set<string>();
     const backlogs = await this.db
       .prepare(
         `SELECT target_id AS target,COUNT(*) AS count,MIN(created_at) AS oldest FROM deliveries
@@ -249,16 +255,18 @@ export class Monitor {
       .all<{ id: string; target: string; updatedAt: number }>();
 
     return [
-      ...stalls.results.map((row): MonitorFinding => {
-        const label = `送信停止（${row.urgent ? '緊急' : '通常'}）${row.target}`;
-        const last = row.lastSuccess === null ? 'なし' : japaneseTime(row.lastSuccess);
-        return {
-          key: `stall:${row.urgent ? 'urgent' : 'normal'}:${row.target}`,
-          kind: 'state',
-          label,
-          text: `${label}：待ち${row.count}件、最古 ${japaneseTime(row.oldest)}、最終成功 ${last}`,
-        };
-      }),
+      ...stalls.results
+        .filter((row) => row.urgent || !waitingForQuota.has(row.target))
+        .map((row): MonitorFinding => {
+          const label = `送信停止（${row.urgent ? '緊急' : '通常'}）${row.target}`;
+          const last = row.lastSuccess === null ? 'なし' : japaneseTime(row.lastSuccess);
+          return {
+            key: `stall:${row.urgent ? 'urgent' : 'normal'}:${row.target}`,
+            kind: 'state',
+            label,
+            text: `${label}：待ち${row.count}件、最古 ${japaneseTime(row.oldest)}、最終成功 ${last}`,
+          };
+        }),
       ...backlogs.results.map((row): MonitorFinding => {
         const label = `送信待ちの滞留 ${row.target}`;
         return {
@@ -286,6 +294,40 @@ export class Monitor {
         };
       }),
     ];
+  }
+
+  // 通常枠の日次上限による待ちは設定どおりの待機で、毎日誤った送信停止を出さないよう除く。
+  // 緊急枠は上限到達でも緊急の通知が出ないことを運用者が知る必要があるため、同じ扱いにしない。
+  private async waitingForNormalQuota(targets: string[], normalBefore: number, now: number): Promise<Set<string>> {
+    const dayStart = Math.floor((now + JST_OFFSET_MS) / DAY_MS) * DAY_MS - JST_OFFSET_MS;
+    const today = publicationDay(now);
+    const yesterday = publicationDay(dayStart - 1);
+    const quotas = await this.db
+      .prepare(
+        `SELECT target_id AS target,day,used FROM quotas
+        WHERE bucket='normal' AND day IN (?,?) AND target_id IN (SELECT value FROM json_each(?))`,
+      )
+      .bind(today, yesterday, JSON.stringify(targets))
+      .all<{ target: string; day: string; used: number }>();
+    const used = (target: string, day: string) =>
+      quotas.results.find((quota) => quota.target === target && quota.day === day)?.used ?? 0;
+
+    const waiting = new Set<string>();
+    for (const target of targets) {
+      const limit = this.config.targets.find((candidate) => candidate.id === target)?.normalDailyLimit;
+      if (limit === undefined) {
+        continue;
+      }
+
+      // 最終送信成功だけで数えると、前日の上限待ちの時間まで含まれ、枠が戻った直後に送信停止になる。
+      const reachedToday = used(target, today) >= limit;
+      const resetRecently = used(target, yesterday) >= limit && dayStart > normalBefore;
+      if (reachedToday || resetRecently) {
+        waiting.add(target);
+      }
+    }
+
+    return waiting;
   }
 
   private async analysisFindings(now: number): Promise<MonitorFinding[]> {

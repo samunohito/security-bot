@@ -15,9 +15,18 @@ let warn: MockInstance<typeof console.warn>;
 beforeEach(async () => {
   warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   await db.batch(
-    ['deliveries', 'targets', 'jobs', 'summaries', 'revisions', 'threats', 'sources', 'settings', 'monitor_alerts'].map(
-      (table) => db.prepare(`DELETE FROM ${table}`),
-    ),
+    [
+      'deliveries',
+      'targets',
+      'jobs',
+      'summaries',
+      'revisions',
+      'threats',
+      'sources',
+      'settings',
+      'monitor_alerts',
+      'quotas',
+    ].map((table) => db.prepare(`DELETE FROM ${table}`)),
   );
 });
 
@@ -32,13 +41,16 @@ function harness(
     send?: WebhookSender;
     monitoring?: Record<string, unknown>;
     sources?: Record<string, unknown>[];
+    target?: Record<string, unknown>;
   } = {},
 ) {
   const sent: unknown[] = [];
   const config = loadConfig({
     dryRun: options.dryRun ?? false,
     sources: options.sources ?? [],
-    targets: [{ id: 'main', enabled: true, baseUrl: 'https://social.example', tokenSecret: 'TOKEN' }],
+    targets: [
+      { id: 'main', enabled: true, baseUrl: 'https://social.example', tokenSecret: 'TOKEN', ...options.target },
+    ],
     monitoring: { webhookSecret: 'MONITOR_WEBHOOK_URL', ...options.monitoring },
   });
   const send: WebhookSender =
@@ -128,6 +140,13 @@ async function putAnalysisJob(values: { id: string; revisionId: string; state: s
     .run();
 }
 
+async function putQuota(day: string, bucket: 'normal' | 'urgent', used: number) {
+  await db
+    .prepare('INSERT INTO quotas(target_id,day,bucket,used) VALUES(?,?,?,?)')
+    .bind('main', day, bucket, used)
+    .run();
+}
+
 async function alertCount() {
   return db.prepare('SELECT COUNT(*) AS n FROM monitor_alerts').first('n');
 }
@@ -179,6 +198,44 @@ describe('Monitor', () => {
     await putDelivery({ id: 'normal-1', createdAt: now - 6 * HOUR });
 
     expect(await keys(monitor)).toContain('stall:normal:main');
+  });
+
+  it('当日の通常枠を日次上限まで使い切っている間は、通常配信が待っていても送信停止にしない', async () => {
+    const { monitor } = harness();
+    await putTarget({ lastNormal: now - 7 * HOUR });
+    await putDelivery({ id: 'normal-1', createdAt: now - 6 * HOUR });
+    await putQuota('2026-12-11', 'normal', 10);
+
+    expect(await keys(monitor)).not.toContain('stall:normal:main');
+  });
+
+  it('前日に通常枠を使い切った場合は、日付が変わった直後に送信停止にせず、日の始まりから期間が過ぎると送信停止にする', async () => {
+    const { monitor } = harness();
+    const dayStart = Date.parse('2026-12-10T15:00:00Z');
+    await putTarget({ lastNormal: dayStart - 15 * HOUR });
+    await putDelivery({ id: 'normal-1', createdAt: dayStart - 14 * HOUR });
+    await putQuota('2026-12-10', 'normal', 10);
+
+    expect(await keys(monitor, dayStart + MINUTE)).not.toContain('stall:normal:main');
+    expect(await keys(monitor, dayStart + 6 * HOUR - MINUTE)).not.toContain('stall:normal:main');
+    expect(await keys(monitor, dayStart + 6 * HOUR)).toContain('stall:normal:main');
+  });
+
+  it('通常枠の日次上限が0なら、通常配信が待っていても送信停止にしない', async () => {
+    const { monitor } = harness({ target: { normalDailyLimit: 0 } });
+    await putTarget();
+    await putDelivery({ id: 'normal-1', createdAt: now - 3 * DAY });
+
+    expect(await keys(monitor)).not.toContain('stall:normal:main');
+    expect(await keys(monitor, now + DAY)).not.toContain('stall:normal:main');
+  });
+
+  it('緊急枠の日次上限に達していても、緊急配信が待っていれば送信停止にする', async () => {
+    const { monitor } = harness();
+    await putUrgentStall();
+    await putQuota('2026-12-11', 'urgent', 10);
+
+    expect(await keys(monitor)).toContain('stall:urgent:main');
   });
 
   it('Webhookが失敗しても例外を出さず、次回に同じ通知を送り直す', async () => {

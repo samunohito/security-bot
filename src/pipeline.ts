@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Config, Environment, SourceConfig, TargetConfig } from './config';
+import { aiBudgetLimits, type Config, type Environment, type SourceConfig, type TargetConfig } from './config';
 import {
   classify,
   digest,
@@ -198,7 +198,8 @@ export class Bot {
     }
 
     const input = this.promptEvidence(revision);
-    const summary = await this.generateSummaryCandidate({ system: SUMMARY_SYSTEM, data: input }, now);
+    const priority = revision.priority <= 1;
+    const summary = await this.generateSummaryCandidate({ system: SUMMARY_SYSTEM, data: input }, now, priority);
     const validation = validateSummary(summary, revision.snapshot.evidence, revision.threat_key, {
       requireActionKind: true,
     });
@@ -207,7 +208,12 @@ export class Bot {
       validation.valid = false;
       validation.reasons.push('fake_provider');
     } else if (validation.valid) {
-      verdict = await this.generate({ system: VERIFY_SYSTEM, data: { ...input, summary } }, verdictSchema, now);
+      verdict = await this.generate(
+        { system: VERIFY_SYSTEM, data: { ...input, summary } },
+        verdictSchema,
+        now,
+        priority,
+      );
       validation.valid = validateVerdict(verdict);
       validation.reasons.push(
         ...verdict.contradictions,
@@ -441,13 +447,13 @@ export class Bot {
     return evidencePrompt(revision.threat_key, revision.snapshot.evidence);
   }
 
-  private async generateSummaryCandidate(request: LlmRequest, now: number): Promise<Summary> {
-    const summary = await this.generate(request, summaryCandidateSchema, now);
+  private async generateSummaryCandidate(request: LlmRequest, now: number, priority: boolean): Promise<Summary> {
+    const summary = await this.generate(request, summaryCandidateSchema, now, priority);
 
     return { ...summary, tags: selectTags(summary.tags) };
   }
 
-  private async generate<T>(request: LlmRequest, schema: z.ZodType<T>, now: number): Promise<T> {
+  private async generate<T>(request: LlmRequest, schema: z.ZodType<T>, now: number, priority: boolean): Promise<T> {
     if (!this.llm) {
       throw new Error('missing_AI_binding');
     }
@@ -460,11 +466,12 @@ export class Bot {
       ((new TextEncoder().encode(input).length + 1024) * this.config.llm.inputNeuronsPerMillion) / 1e6 +
       ((request.maxOutputTokens ?? this.config.llm.maxOutputTokens) * this.config.llm.outputNeuronsPerMillion) / 1e6;
     const id = crypto.randomUUID();
-    if (!(await this.store.reserveBudget(id, now, estimate, this.config.budget))) {
+    const limits = aiBudgetLimits(this.config.budget, priority);
+    if (
+      !(await this.store.reserveBudget(id, now, estimate, { ...limits, concurrency: this.config.budget.concurrency }))
+    ) {
       const used = await this.store.budgetStatus(now);
-      const exhausted =
-        (used?.calls ?? 0) >= this.config.budget.maxCalls ||
-        (used?.neurons ?? 0) + estimate > this.config.budget.neurons;
+      const exhausted = (used?.calls ?? 0) >= limits.maxCalls || (used?.neurons ?? 0) + estimate > limits.neurons;
       throw new Deferred(
         exhausted ? tomorrowUtc(now) : now + 60000,
         exhausted ? 'AI_daily_budget_exhausted' : 'AI_concurrency_limit',
@@ -544,6 +551,7 @@ export class Bot {
 
     let cached = await this.store.getSummary(revision);
     const fakeLlm = this.config.llm.provider === 'fake' && !this.providers.llm;
+    const priority = revision.priority <= 1;
     if (cached?.validation.reasons.includes('fake_provider') && !fakeLlm) {
       cached = null;
     }
@@ -552,6 +560,7 @@ export class Bot {
       const summary = await this.generateSummaryCandidate(
         { system: SUMMARY_SYSTEM, data: this.promptEvidence(revision) },
         now,
+        priority,
       );
       const validation = validateSummary(summary, revision.snapshot.evidence, revision.threat_key, {
         requireActionKind: true,
@@ -577,6 +586,7 @@ export class Bot {
         },
         verdictSchema,
         now,
+        priority,
       );
       cached.validation = {
         ...cached.validation,
@@ -649,6 +659,7 @@ export class Bot {
         throw error;
       }
       let cached = await this.store.getShortened(deliveryId, revision.evidence_hash);
+      const priority = revision.priority <= 1;
       if (!cached) {
         const shorter = await this.generateSummaryCandidate(
           {
@@ -660,6 +671,7 @@ export class Bot {
             },
           },
           now,
+          priority,
         );
         const check = validateSummary(shorter, revision.snapshot.evidence, revision.threat_key, {
           requireActionKind: true,
@@ -683,6 +695,7 @@ export class Bot {
           },
           verdictSchema,
           now,
+          priority,
         );
         cached.validation = {
           ...cached.validation,

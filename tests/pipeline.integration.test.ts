@@ -767,6 +767,47 @@ describe('complete pipeline', () => {
     expect(await store.getJob('verify')).toMatchObject({ state: 'deferred', attempts: 0 });
   });
 
+  it('AI予算が確保分まで減っていても、緊急の版は当日中に解析する', async () => {
+    const { bot: original, store, queue } = harness();
+    const requests: LlmRequest[] = [];
+    const bot = new Bot(
+      original.env,
+      { ...original.config, budget: { ...original.config.budget, maxCalls: 10, priorityReservePercent: 20 } },
+      {
+        ...original.providers,
+        llm: {
+          async generateStructured<T>(request: LlmRequest, schema: z.ZodType<T>) {
+            requests.push(request);
+            return original.providers.llm!.generateStructured(request, schema);
+          },
+        },
+      },
+    );
+    await db.prepare('INSERT INTO budgets(day,calls) VALUES(?,?)').bind('2026-10-27', 8).run();
+    // 8.1の解析を先に登録し、緊急の版より前に実行される並びにする。
+    const [highId] = await store.ingest({ ...item, id: '2', cves: ['CVE-2026-2222'] }, now);
+    await bot.tick(now);
+    const [urgentId] = await store.ingest({ ...item, exploited: true }, now);
+
+    await bot.tick(now);
+    await processAll(bot, now);
+
+    const urgentSummary = await store.getSummary((await store.getRevision(urgentId!))!);
+    expect(urgentSummary?.validation.valid).toBe(true);
+    expect(await store.getSummary((await store.getRevision(highId!))!)).toBeNull();
+    const highJob = (await store.list('jobs')).find((job) => String(job.id).startsWith(`analyze:${highId}:`));
+    expect(highJob).toMatchObject({
+      state: 'deferred',
+      attempts: 0,
+      error: 'AI_daily_budget_exhausted',
+      available_at: now + 86400000,
+    });
+    expect(queue).not.toContain(highJob?.id);
+    expect(requests.map((request) => request.system)).toEqual([SUMMARY_SYSTEM, VERIFY_SYSTEM]);
+    expect(requests.every((request) => JSON.stringify(request.data).includes('CVE-2026-1111'))).toBe(true);
+    expect((await store.budgetStatus(now))?.calls).toBe(10);
+  });
+
   it('設定のFake LLMで要約を生成し、意味検証を通過したことにはしない', async () => {
     const config = loadConfig({ sources: [], llm: { provider: 'fake' }, targets: [{ id: 'local', provider: 'fake' }] });
     const bot = new Bot(

@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig, parseConfig } from '../src/config';
+import { aiBudgetLimits, loadConfig, parseConfig } from '../src/config';
 
 describe('configuration', () => {
+  it('AI予算の一部を緊急・Critical用に確保し、それ以外の上限を引き下げる', () => {
+    const budget = loadConfig({ budget: { maxCalls: 10, neurons: 1000 } }).budget;
+    expect(budget.priorityReservePercent).toBe(20);
+    expect(aiBudgetLimits(budget, true)).toEqual({ maxCalls: 10, neurons: 1000 });
+    expect(aiBudgetLimits(budget, false)).toEqual({ maxCalls: 8, neurons: 800 });
+    expect(() => loadConfig({ budget: { priorityReservePercent: 91 } })).toThrow();
+  });
+
   it('Queue保持期間は既定24時間で実Queueに合わせて変更できる', () => {
     expect(loadConfig().queue.messageRetentionSeconds).toBe(86400);
     expect(loadConfig({ queue: { messageRetentionSeconds: 172800 } }).queue.messageRetentionSeconds).toBe(172800);

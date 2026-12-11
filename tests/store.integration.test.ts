@@ -61,6 +61,63 @@ beforeEach(async () => {
 });
 
 describe('durable work', () => {
+  async function ingestPriorityRevisions() {
+    const [high] = await store.ingest({ ...item, id: 'high', cves: ['CVE-2026-3001'] }, now);
+    const [critical] = await store.ingest(
+      { ...item, id: 'critical', cves: ['CVE-2026-3002'], scores: [{ score: 9.8, version: '3.1', issuer: 'JVN' }] },
+      now,
+    );
+    const [urgent] = await store.ingest({ ...item, id: 'urgent', cves: ['CVE-2026-3003'], exploited: true }, now);
+
+    return { high: high!, critical: critical!, urgent: urgent! };
+  }
+
+  it('緊急・Criticalの解析を、ほかの解析と収集より先に配送する', async () => {
+    const { high, critical, urgent } = await ingestPriorityRevisions();
+    await store.enqueue('collect', 'collect', { sourceId: 'jvn' }, now - 3000, now - 3000);
+    await store.enqueue('other', 'analyze', { revisionId: high }, now - 2000, now - 2000);
+    await store.enqueue('critical', 'analyze', { revisionId: critical }, now - 1000, now - 1000);
+    await store.enqueue('urgent', 'analyze', { revisionId: urgent }, now);
+    await store.enqueue('publish', 'publish', { deliveryId: 'x' }, now);
+
+    expect((await store.outbox(now)).map((job) => job.id)).toEqual([
+      'publish',
+      'urgent',
+      'critical',
+      'collect',
+      'other',
+    ]);
+  });
+
+  it('一般枠を使い切ると、緊急・Critical以外の解析だけを翌UTC日へ延期する', async () => {
+    const budget = loadConfig({ budget: { maxCalls: 10, neurons: 1000 } }).budget;
+    const { high, critical, urgent } = await ingestPriorityRevisions();
+    await store.enqueue('other', 'analyze', { revisionId: high }, now - 2000, now - 2000);
+    await store.enqueue('critical', 'analyze', { revisionId: critical }, now - 1000, now - 1000);
+    await store.enqueue('urgent', 'analyze', { revisionId: urgent }, now);
+    await db.prepare('INSERT INTO budgets(day,calls) VALUES(?,?)').bind('2026-10-27', 8).run();
+
+    await store.deferAiJobs(now, budget, false);
+
+    expect(await store.getJob('other')).toMatchObject({
+      state: 'deferred',
+      error: 'AI_daily_budget_exhausted',
+      available_at: Date.parse('2026-10-28T00:00:00Z'),
+    });
+    expect(await store.getJob('critical')).toMatchObject({ state: 'pending' });
+    expect(await store.getJob('urgent')).toMatchObject({ state: 'pending' });
+
+    await db.prepare('UPDATE budgets SET calls=? WHERE day=?').bind(10, '2026-10-27').run();
+    await store.deferAiJobs(now, budget, false);
+
+    for (const id of ['critical', 'urgent']) {
+      expect(await store.getJob(id)).toMatchObject({
+        state: 'deferred',
+        error: 'AI_daily_budget_exhausted',
+        available_at: Date.parse('2026-10-28T00:00:00Z'),
+      });
+    }
+  });
   it('投稿間隔と最低間隔の両方を満たす時刻まで待つ', async () => {
     await store.syncTargets([target]);
     await db

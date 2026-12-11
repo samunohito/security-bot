@@ -79,6 +79,7 @@ export const configSchema = z.object({
     concurrency: z.number().int().min(1).max(20),
     neurons: positive,
     queueOperations: z.number().int().positive().default(8000),
+    priorityReservePercent: z.number().min(0).max(90).default(20),
   }),
   llm: z.object({
     provider: z.enum(['workers-ai', 'fake']).default('workers-ai'),
@@ -97,6 +98,23 @@ export type Config = z.infer<typeof configSchema>;
 export type SourceConfig = Config['sources'][number];
 export type TargetConfig = Config['targets'][number];
 export type Environment = Record<string, unknown>;
+
+/**
+ * 版の優先度に応じたAIの日次上限を返す。
+ * 緊急・Criticalは設定値そのまま、それ以外は確保分を差し引いた一般枠を上限とする。
+ */
+export function aiBudgetLimits(budget: Config['budget'], priority: boolean): { maxCalls: number; neurons: number } {
+  if (priority) {
+    return { maxCalls: budget.maxCalls, neurons: budget.neurons };
+  }
+
+  const share = 100 - budget.priorityReservePercent;
+
+  return {
+    maxCalls: Math.floor((budget.maxCalls * share) / 100),
+    neurons: (budget.neurons * share) / 100,
+  };
+}
 
 function booleanEnv(value: unknown, fallback: boolean): boolean {
   if (value === undefined) {

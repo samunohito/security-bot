@@ -1,7 +1,7 @@
 import { and, asc, desc, eq, inArray, lt, lte, ne, or, sql } from 'drizzle-orm';
 import { drizzle, type DrizzleD1Database } from 'drizzle-orm/d1';
 import * as tables from './db/schema';
-import type { Config, SourceConfig, TargetConfig } from './config';
+import { aiBudgetLimits, type Config, type SourceConfig, type TargetConfig } from './config';
 import {
   classify,
   digest,
@@ -194,8 +194,16 @@ export class Store {
       .run();
   }
 
-  /** 投稿を優先し、同じ優先度では実行可能時刻順にOutboxジョブを取得する。 */
+  /**
+   * 投稿、緊急の版の解析、Criticalの版の解析、その他の順にOutboxジョブを取得する。
+   * 同じ優先度では実行可能時刻順に並べる。
+   */
   async outbox(now: number, limit = 20): Promise<Job[]> {
+    // 同じ版IDのまま優先度が変わるため、登録時に順位を保存せず配送時に版を参照する。
+    const analysisRank = sql`COALESCE((SELECT 1+r.priority FROM revisions r
+      WHERE r.id=json_extract(CASE WHEN json_valid(${tables.jobs.payload}) THEN ${tables.jobs.payload} ELSE '{}' END,'$.revisionId')
+      AND r.priority<=1),3)`;
+
     return this.orm
       .select()
       .from(tables.jobs)
@@ -206,26 +214,35 @@ export class Store {
           sql`COALESCE(${tables.jobs.dispatch_until},${tables.jobs.dispatched_at}+${this.dispatchWaitMs()},0)<=${now}`,
         ),
       )
-      .orderBy(sql`CASE WHEN ${tables.jobs.type}='publish' THEN 0 ELSE 1 END`, asc(tables.jobs.available_at))
+      .orderBy(
+        sql`CASE ${tables.jobs.type} WHEN 'publish' THEN 0 WHEN 'analyze' THEN ${analysisRank} ELSE 3 END`,
+        asc(tables.jobs.available_at),
+      )
       .limit(limit)
       .all();
   }
 
-  /** 当日のAI予算切れで生成・検証が必要な未配送ジョブを翌UTC日まで延期する。 */
+  /**
+   * 当日のAI予算切れで生成・検証が必要な未配送ジョブを翌UTC日まで延期する。
+   * 緊急・Criticalの版は予算全体、それ以外は確保分を除いた一般枠を上限として判定する。
+   */
   async deferAiJobs(now: number, budget: Config['budget'], fakeLlm: boolean) {
     if (fakeLlm) {
       return;
     }
 
     const until = Math.floor(now / 86400000) * 86400000 + 86400000;
+    const priority = aiBudgetLimits(budget, true);
+    const general = aiBudgetLimits(budget, false);
     await this.statement(
       `UPDATE jobs SET state='deferred',error='AI_daily_budget_exhausted',available_at=?,dispatched_at=NULL,dispatch_token=NULL,dispatch_until=NULL
        WHERE type='analyze' AND state IN ('pending','deferred') AND available_at<=?
        AND COALESCE(dispatch_until,dispatched_at+?,0)<=?
-       AND EXISTS(SELECT 1 FROM budgets WHERE day=? AND (calls>=? OR neurons>=?))
        AND EXISTS(
-         SELECT 1 FROM revisions r LEFT JOIN summaries s ON s.revision_id=r.id AND s.evidence_hash=r.evidence_hash
+         SELECT 1 FROM revisions r JOIN budgets b ON b.day=?
+         LEFT JOIN summaries s ON s.revision_id=r.id AND s.evidence_hash=r.evidence_hash
          WHERE r.id=json_extract(CASE WHEN json_valid(jobs.payload) THEN jobs.payload ELSE '{}' END,'$.revisionId')
+         AND (b.calls>=CASE WHEN r.priority<=1 THEN ? ELSE ? END OR b.neurons>=CASE WHEN r.priority<=1 THEN ? ELSE ? END)
          AND (s.revision_id IS NULL OR EXISTS(
            SELECT 1 FROM json_each(s.validation,'$.reasons') WHERE value IN ('verification_pending','fake_provider')
          ))
@@ -235,8 +252,10 @@ export class Store {
       this.dispatchWaitMs(),
       now,
       utcDay(now),
-      budget.maxCalls,
-      budget.neurons,
+      priority.maxCalls,
+      general.maxCalls,
+      priority.neurons,
+      general.neurons,
     ).run();
   }
 

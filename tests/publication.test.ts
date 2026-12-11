@@ -18,7 +18,11 @@ describe('発信方式と重大度', () => {
     expect(digestWindow(boundary - 1, 21600).end).toBe(boundary - 21600000);
   });
   it('設定を省略すると既存方式、明示すると6時間まとめを使う', () => {
-    expect(loadConfig({}).publishing).toEqual({ mode: 'individual', digestIntervalSeconds: 21600 });
+    expect(loadConfig({}).publishing).toEqual({
+      mode: 'individual',
+      digestIntervalSeconds: 21600,
+      highDigestMinimumScore: 7,
+    });
     expect(loadConfig({ publishing: { mode: 'nvd-high-digest' } }).publishing.digestIntervalSeconds).toBe(21600);
   });
 });

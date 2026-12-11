@@ -66,8 +66,9 @@ export const configSchema = z.object({
     .object({
       mode: z.enum(['individual', 'nvd-high-digest']).default('individual'),
       digestIntervalSeconds: z.number().int().min(3600).max(86400).default(21600),
+      highDigestMinimumScore: z.number().min(7).max(8.9).default(7),
     })
-    .default({ mode: 'individual', digestIntervalSeconds: 21600 }),
+    .default({ mode: 'individual', digestIntervalSeconds: 21600, highDigestMinimumScore: 7 }),
   pollIntervalSeconds: interval,
   sources: z.array(sourceSchema),
   targets: z.array(targetSchema),

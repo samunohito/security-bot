@@ -5,17 +5,6 @@ function japaneseTime(time: number): string {
   return new Date(time + 9 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
 }
 
-/** 検証済みの項目を、期間・分割番号を含む文字数上限内のまとめ本文にする。 */
-export function formatDigest(
-  entries: { id: string; text: string }[],
-  window: { start: number; end: number },
-  maxCharacters: number,
-  maxEntries = entries.length,
-): { ids: string[]; text: string }[] {
-  const header = `NVD Highまとめ ${japaneseTime(window.start)}〜${japaneseTime(window.end)} JST`;
-  return paginateDigest(entries, header, '#NVD', maxCharacters, maxEntries);
-}
-
 /** KEVの追加件数と悪用確認を明示し、投稿先の上限内に分割する。 */
 export function formatKevDigest(
   entries: { id: string; text: string }[],

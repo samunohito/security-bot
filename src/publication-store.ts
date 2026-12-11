@@ -12,7 +12,8 @@ export interface PublicationDecision {
 export interface DigestMember {
   revision: Revision;
   decision: PublicationDecision;
-  summary: Summary;
+  /** KEVのまとめだけが持つ。NVD Highのまとめは要約を使わない。 */
+  summary?: Summary;
 }
 
 // 送信結果が確定していない場合も、同じKEV掲載を別のまとめへ移さない。
@@ -69,6 +70,20 @@ export class PublicationStore {
       snapshot.evidence.every(
         (entry) => this.config?.sources.find((source) => source.id === entry.sourceId)?.kind === 'nvd',
       )
+    );
+  }
+
+  /**
+   * NVD Highのまとめだけで扱い、解析を要しない版かを判定する。
+   * Critical昇格・悪用確認・非NVD根拠・却下訂正で個別投稿の対象になった版は偽を返す。
+   */
+  digestOnly(revision: Pick<Revision, 'snapshot' | 'kev_batch'>): boolean {
+    if (!this.enabled || revision.kev_batch || revision.snapshot.rejected || !this.nvdOnly(revision.snapshot)) {
+      return false;
+    }
+
+    return (
+      publicationRoute(severityLevel(revision.snapshot.scores), true, classify(revision.snapshot).urgent) === 'digest'
     );
   }
 
@@ -232,6 +247,7 @@ export class PublicationStore {
       level: number;
       exploited: number;
       event_at: number;
+      summary_json: string | null;
     }[]
   > {
     return (
@@ -242,6 +258,7 @@ export class PublicationStore {
         level: number;
         exploited: number;
         event_at: number;
+        summary_json: string | null;
       }>()
     ).results;
   }
@@ -315,14 +332,15 @@ export class PublicationStore {
         WHERE r.id=deliveries.revision_id AND o.nvd_only=1 AND r.priority=2 AND r.urgent=0 AND json_extract(r.snapshot,'$.rejected')=0)`)
       .bind(now)
       .run();
+    // 要約を所属に保存していた旧形式の未送信まとめは、作り直して新形式で載せる。
     await this.db
       .prepare(`UPDATE deliveries SET state='stale',error='digest_members_changed',updated_at=?
       WHERE mode='digest' AND kev_batch IS NULL AND state IN ('ready','held','preview') AND EXISTS(
         SELECT 1 FROM delivery_items i LEFT JOIN threats t ON t.key=i.threat_key LEFT JOIN revisions r ON r.id=t.revision_id
-        LEFT JOIN publication_observations o ON o.threat_key=i.threat_key LEFT JOIN summaries s ON s.revision_id=r.id
+        LEFT JOIN publication_observations o ON o.threat_key=i.threat_key
         WHERE i.delivery_id=deliveries.id AND (r.id IS NULL OR r.id<>i.revision_id OR r.evidence_hash<>i.evidence_hash
           OR r.priority<>2 OR r.urgent=1 OR COALESCE(o.nvd_only,0)<>1 OR o.high_at IS NULL OR o.high_at<>i.event_at
-          OR s.evidence_hash IS NULL OR s.evidence_hash<>i.evidence_hash OR i.summary_json IS NULL OR s.summary<>i.summary_json))`)
+          OR i.summary_json IS NOT NULL))`)
       .bind(now)
       .run();
     await this.resumeDigests("mode='digest' AND kev_batch IS NULL", activeTargets, now).run();
@@ -457,10 +475,11 @@ export class PublicationStore {
             token,
           ),
       );
+      // summary_jsonはNULLのまま残す。値のある所属は旧形式として送信前に無効化される。
       statements.push(
         this.db
-          .prepare(`INSERT OR IGNORE INTO delivery_items(delivery_id,threat_key,revision_id,evidence_hash,level,exploited,event_at,summary_json)
-        SELECT ?,json_extract(value,'$.key'),json_extract(value,'$.revision'),json_extract(value,'$.hash'),json_extract(value,'$.level'),0,json_extract(value,'$.eventAt'),json_extract(value,'$.summary') FROM json_each(?)
+          .prepare(`INSERT OR IGNORE INTO delivery_items(delivery_id,threat_key,revision_id,evidence_hash,level,exploited,event_at)
+        SELECT ?,json_extract(value,'$.key'),json_extract(value,'$.revision'),json_extract(value,'$.hash'),json_extract(value,'$.level'),0,json_extract(value,'$.eventAt') FROM json_each(?)
         WHERE EXISTS(SELECT 1 FROM digest_windows WHERE target_id=? AND window_end=? AND token=?)`)
           .bind(
             id,
@@ -471,7 +490,6 @@ export class PublicationStore {
                 hash: member.revision.evidence_hash,
                 level: member.decision.level,
                 eventAt: member.decision.eventAt,
-                summary: JSON.stringify(member.summary),
               })),
             ),
             target,
@@ -485,8 +503,9 @@ export class PublicationStore {
 
   /** まとめの全項目が現在も送信可能かを確認する。 */
   async digestCurrent(delivery: Delivery): Promise<boolean> {
-    const strict = this.config?.targets.find((target) => target.id === delivery.target_id)?.qualityGate.enabled ?? true;
     if (delivery.kev_batch !== null) {
+      const strict =
+        this.config?.targets.find((target) => target.id === delivery.target_id)?.qualityGate.enabled ?? true;
       return Boolean(
         await this.db
           .prepare(`SELECT 1 FROM deliveries WHERE id=? AND ${kevDigestCurrentSql('?')}`)
@@ -495,7 +514,7 @@ export class PublicationStore {
       );
     }
     const members = await this.members(delivery.id);
-    if (!members.length) {
+    if (!members.length || members.some((member) => member.summary_json !== null)) {
       return false;
     }
     for (const member of members) {
@@ -504,21 +523,6 @@ export class PublicationStore {
         .bind(member.revision_id, member.evidence_hash)
         .first<Omit<Revision, 'snapshot'> & { snapshot: string }>();
       if (!row) {
-        return false;
-      }
-      const quality = await this.db
-        .prepare(
-          'SELECT s.summary,s.validation,i.summary_json FROM summaries s JOIN delivery_items i ON i.revision_id=s.revision_id AND i.evidence_hash=s.evidence_hash WHERE i.delivery_id=? AND i.threat_key=?',
-        )
-        .bind(delivery.id, member.threat_key)
-        .first<{ summary: string; validation: string; summary_json: string | null }>();
-      const validation = quality ? (JSON.parse(quality.validation) as { valid: boolean; complete: boolean }) : null;
-      if (
-        !quality ||
-        quality.summary !== quality.summary_json ||
-        !validation?.valid ||
-        (strict && !validation.complete)
-      ) {
         return false;
       }
       const decision = await this.decision(

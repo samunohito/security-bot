@@ -33,6 +33,7 @@ const item: SourceItem = {
 };
 beforeEach(async () => {
   for (const table of [
+    'cve_products',
     'digest_windows',
     'delivery_items',
     'publication_observations',
@@ -62,6 +63,7 @@ function harness(
   beforeVerify?: (key: string) => Promise<void>,
 ) {
   const sent: string[] = [];
+  let llmCalls = 0;
   const config = loadConfig({
     dryRun: false,
     publishing: { mode: 'nvd-high-digest' },
@@ -109,6 +111,7 @@ function harness(
     products: async () => [],
     llm: {
       async generateStructured<T>(request: { system: string; data: unknown }, schema: z.ZodType<T>) {
+        llmCalls++;
         if (request.system === VERIFY_SYSTEM) {
           await beforeVerify?.((request.data as { key: string }).key);
         }
@@ -144,7 +147,7 @@ function harness(
       },
     }),
   });
-  return { bot, sent };
+  return { bot, sent, llmCalls: () => llmCalls };
 }
 async function drain(bot: Bot, at: number) {
   for (let step = 0; step < 30; step++) {
@@ -400,9 +403,7 @@ it('Highは6時間の区切りまで待ち、掲載後のCriticalを個別通知
   await bot.store.ingest(item, now);
   await bot.tick(now);
   await drain(bot, now);
-  expect(await bot.store.list('summaries'), JSON.stringify(await bot.store.list('jobs'))).toMatchObject([
-    { validation: { valid: true } },
-  ]);
+  expect(await bot.store.list('summaries'), JSON.stringify(await bot.store.list('jobs'))).toEqual([]);
   expect(sent).toEqual([]);
   await bot.tick(boundary - 1);
   await drain(bot, boundary - 1);
@@ -411,8 +412,7 @@ it('Highは6時間の区切りまで待ち、掲載後のCriticalを個別通知
   await drain(bot, boundary);
   expect(sent).toHaveLength(1);
   expect(sent[0]).toContain('NVD Highまとめ');
-  expect(sent[0]).toContain('CVE-2026-1111');
-  expect(sent[0]).toContain('\n対策: 2.0へ更新\n');
+  expect(sent[0]).toContain('[CVE-2026-1111](https://nvd.nist.gov/vuln/detail/CVE-2026-1111)');
   await bot.store.ingest(
     { ...item, modifiedAt: boundary + 60000, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] },
     boundary + 60000,
@@ -480,7 +480,7 @@ it('要約待ちで今は送れないCriticalの配信は、ほかの通常配�
   expect(await bot.store.reserveDelivery(highDigest.id, bot.config.targets[0]!, boundary)).not.toBeNull();
 });
 it.each([
-  { maxCharacters: 400, expectedCounts: [2, 2, 2] },
+  { maxCharacters: 400, expectedCounts: [1, 5] },
   { maxCharacters: 2000, expectedCounts: [6] },
 ])(
   '投稿先の上限 $maxCharacters 文字で項目を分割し、4件を超えても収容する',
@@ -496,13 +496,13 @@ it.each([
 
     const deliveries = await bot.store.list('deliveries');
     const bodies = deliveries.map((delivery) => (JSON.parse(delivery.prepared!) as { text: string }).text);
-    expect(bodies.map((body) => body.match(/・CVE-/g)?.length ?? 0).sort()).toEqual(expectedCounts);
+    expect(bodies.map((body) => body.match(/\[CVE-\d+-\d+\]\(/g)?.length ?? 0).sort()).toEqual(expectedCounts);
     expect(bodies.every((body) => [...body].length <= maxCharacters)).toBe(true);
     expect(bodies.every((body) => !body.includes('[High]') && !body.includes('出典:'))).toBe(true);
-    expect(
-      bodies.every((body) => (body.match(/対策: 2.0へ更新/g)?.length ?? 0) === (body.match(/・CVE-/g)?.length ?? 0)),
-    ).toBe(true);
-    expect(sent[0]).toContain('・CVE-2026-1111｜新規｜CVSS 8\nAcme：Acmeの脆弱性\n影響: Acme 1.0でコード実行\n');
+    expect(bodies.every((body) => !body.includes('対策:') && !body.includes('影響:'))).toBe(true);
+    expect(sent[0]).toContain(
+      '・製品名未取得｜6件｜最大8\n[CVE-2026-1111](https://nvd.nist.gov/vuln/detail/CVE-2026-1111)',
+    );
     const members = (
       await Promise.all(deliveries.map((delivery) => bot.store.publications.members(delivery.id)))
     ).flat();
@@ -530,21 +530,195 @@ it('まとめがunknownになっても次の期間へ自動で載せ直さない
   expect(sent).toHaveLength(1);
   expect((await bot.store.list('deliveries'))[0]?.state).toBe('unknown');
 });
-it('まとめ待ちのHighがCriticalになったらまとめから除く', async () => {
-  const { bot, sent } = harness();
+it('NVDのみのHighは、LLMを呼ばずに製品名とCVEリンクでまとめる', async () => {
+  const { bot, sent, llmCalls } = harness();
+  await bot.store.ingest(item, now);
+  await bot.store.saveProducts('CVE-2026-1111', [{ vendor: 'Acme', product: 'Widget' }], now);
+  await bot.tick(now);
+  await drain(bot, now);
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('・Acme｜1件｜8\nWidget\n[CVE-2026-1111](https://nvd.nist.gov/vuln/detail/CVE-2026-1111)');
+  expect(sent[0]).toContain('#NVD');
+  expect(llmCalls()).toBe(0);
+  expect(await bot.store.list('summaries')).toEqual([]);
+  expect((await bot.store.list('jobs')).filter((job) => job.type === 'analyze')).toEqual([]);
+});
+it('製品名を取得できなかったHighは、製品名未取得としてまとめる', async () => {
+  const { bot, sent, llmCalls } = harness();
   await bot.store.ingest(item, now);
   await bot.tick(now);
   await drain(bot, now);
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('・製品名未取得｜1件｜8\n[CVE-2026-1111](https://nvd.nist.gov/vuln/detail/CVE-2026-1111)');
+  expect(llmCalls()).toBe(0);
+});
+it('60件のHighを、LLMを呼ばずに上限内へ分割して1回ずつ載せる', async () => {
+  const { bot, sent, llmCalls } = harness(undefined, 500);
+  const keys = Array.from({ length: 60 }, (_, index) => `CVE-2026-${10000 + index}`);
+  for (const [index, key] of keys.entries()) {
+    await bot.store.ingest(
+      { ...item, id: key, cves: [key], url: `https://nvd.nist.gov/vuln/detail/${key}` },
+      now + index,
+    );
+  }
+  await bot.tick(now);
+  await drain(bot, now);
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+
+  const deliveries = await bot.store.list('deliveries');
+  const bodies = deliveries.map((delivery) => (JSON.parse(delivery.prepared!) as { text: string }).text);
+  expect(deliveries.length).toBeGreaterThan(1);
+  expect(deliveries.every((delivery) => delivery.mode === 'digest')).toBe(true);
+  expect(sent).toHaveLength(1);
+  expect(bodies).toContain(sent[0]);
+  expect(bodies.every((body) => [...body].length <= 500)).toBe(true);
+  const linked = bodies.flatMap((body) => [...body.matchAll(/\[(CVE-2026-\d+)\]\(/g)].map((match) => match[1]));
+  expect(linked.sort()).toEqual(keys);
+  const members = (await Promise.all(deliveries.map((delivery) => bot.store.publications.members(delivery.id)))).flat();
+  expect(members.map((member) => member.threat_key).sort()).toEqual(keys);
+  expect(llmCalls()).toBe(0);
+}, 15000);
+it('まとめ待ちのHighがCriticalになると、解析して個別投稿する', async () => {
+  const { bot, sent, llmCalls } = harness();
+  await bot.store.ingest(item, now);
+  await bot.tick(now);
+  await drain(bot, now);
+  expect(llmCalls()).toBe(0);
   await bot.store.ingest(
     { ...item, modifiedAt: now + 1000, scores: [{ score: 9, version: '3.1', issuer: 'nvd' }] },
     now + 1000,
   );
   await bot.tick(now + 1000);
   await drain(bot, now + 1000);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('[Critical]');
+  expect(llmCalls()).toBeGreaterThan(0);
   await bot.tick(boundary);
   await drain(bot, boundary);
   expect(sent).toHaveLength(1);
+});
+it('下限スコア未満のHighは掲載せず、後でCriticalになれば個別投稿する', async () => {
+  const { bot: original, sent } = harness();
+  const bot = new Bot(
+    original.env,
+    { ...original.config, publishing: { ...original.config.publishing, highDigestMinimumScore: 8 } },
+    original.providers,
+  );
+  const low = { ...item, scores: [{ score: 7.5, version: '3.1', issuer: 'nvd' }] };
+  await bot.store.ingest(low, now);
+  await bot.tick(now);
+  await drain(bot, now);
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+  expect(sent).toEqual([]);
+  expect(await db.prepare('SELECT COUNT(*) AS n FROM delivery_items').first('n')).toBe(0);
+
+  await bot.store.ingest(
+    { ...low, modifiedAt: boundary + 60000, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] },
+    boundary + 60000,
+  );
+  await bot.tick(boundary + 60000);
+  await drain(bot, boundary + 60000);
+  expect(sent).toHaveLength(1);
   expect(sent[0]).toContain('[Critical]');
+});
+it('まとめの下限スコアを変えても解析ジョブを作り直さない', async () => {
+  const { bot } = harness();
+  const raised = new Bot(
+    bot.env,
+    { ...bot.config, publishing: { ...bot.config.publishing, highDigestMinimumScore: 8 } },
+    bot.providers,
+  );
+  await bot.store.ingest({ ...item, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] }, now);
+  await bot.tick(now);
+  await raised.tick(now + 1000);
+  expect((await bot.store.list('jobs')).filter((job) => job.type === 'analyze')).toHaveLength(1);
+});
+it('登録済みのHigh向け解析ジョブは、LLMを呼ばずに完了する', async () => {
+  const { bot, llmCalls } = harness();
+  const [id] = await bot.store.ingest(item, now);
+  await bot.store.enqueue('registered-high-analysis', 'analyze', { revisionId: id }, now);
+  await bot.runJob('registered-high-analysis', now);
+  expect(await bot.store.getJob('registered-high-analysis')).toMatchObject({ state: 'done' });
+  expect(llmCalls()).toBe(0);
+  expect(await bot.store.list('summaries')).toEqual([]);
+});
+it('切り替え前の未送信のまとめは作り直し、結果不明のまとめは変えない', async () => {
+  const { bot, sent } = harness();
+  const earlier = now - 4 * 3600000;
+  const legacyWindow = { start: now - 9 * 3600000, end: now - 3 * 3600000 };
+  const legacy = [
+    { key: 'CVE-2026-1111', id: 'legacy-ready', state: 'ready' },
+    { key: 'CVE-2026-2222', id: 'legacy-unknown', state: 'unknown' },
+  ];
+  for (const { key } of legacy) {
+    await bot.store.ingest(
+      {
+        ...item,
+        id: key,
+        cves: [key],
+        url: `https://nvd.nist.gov/vuln/detail/${key}`,
+        publishedAt: earlier,
+        modifiedAt: earlier,
+        fetchedAt: earlier,
+      },
+      earlier,
+    );
+  }
+  await db
+    .prepare("INSERT INTO digest_windows(target_id,window_end,token) VALUES('main',?,'legacy')")
+    .bind(legacyWindow.end)
+    .run();
+  for (const { key, id, state } of legacy) {
+    await db
+      .prepare(`INSERT INTO deliveries(id,target_id,mode,window_start,window_end,event_at,state,urgent,available_at,prepared,created_at,updated_at)
+        VALUES(?,'main','digest',?,?,?,?,0,?,?,?,?)`)
+      .bind(
+        id,
+        legacyWindow.start,
+        legacyWindow.end,
+        earlier,
+        state,
+        earlier,
+        JSON.stringify({ text: `NVD Highまとめ (1/1)\n\n・${key}｜新規｜CVSS 8\nAcme：Acmeの脆弱性\n\n#NVD` }),
+        earlier,
+        earlier,
+      )
+      .run();
+    await db
+      .prepare(`INSERT INTO delivery_items(delivery_id,threat_key,revision_id,evidence_hash,level,exploited,event_at,summary_json)
+        SELECT ?,r.threat_key,r.id,r.evidence_hash,2,0,?,? FROM revisions r JOIN threats t ON t.revision_id=r.id WHERE t.key=?`)
+      .bind(id, earlier, JSON.stringify({ overview: null, impact: null, action: null, uncertainties: [] }), key)
+      .run();
+  }
+  const unknownBefore = await bot.store.getDelivery('legacy-unknown');
+  const unknownMembersBefore = await bot.store.publications.members('legacy-unknown');
+
+  await bot.tick(now);
+  await drain(bot, now);
+  expect(await bot.store.getDelivery('legacy-ready')).toMatchObject({
+    state: 'stale',
+    error: 'digest_members_changed',
+  });
+  expect(await bot.store.getDelivery('legacy-unknown')).toEqual(unknownBefore);
+  expect(await bot.store.publications.members('legacy-unknown')).toEqual(unknownMembersBefore);
+  expect(sent).toEqual([]);
+
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('[CVE-2026-1111](https://nvd.nist.gov/vuln/detail/CVE-2026-1111)');
+  expect(sent[0]).not.toContain('CVE-2026-2222');
+  const rebuilt = (await bot.store.list('deliveries')).find((delivery) => delivery.state === 'sent')!;
+  expect(await bot.store.publications.members(rebuilt.id)).toMatchObject([
+    { threat_key: 'CVE-2026-1111', summary_json: null },
+  ]);
+  expect(await bot.store.getDelivery('legacy-unknown')).toEqual(unknownBefore);
 });
 it('古い未評価CVEの初評価とMediumからHighへの昇格をまとめる', async () => {
   for (const initial of [0, 6]) {
@@ -560,7 +734,7 @@ it('古い未評価CVEの初評価とMediumからHighへの昇格をまとめる
     await bot.tick(boundary);
     await drain(bot, boundary);
     expect(sent).toHaveLength(1);
-    expect(sent[0]).toContain(initial ? 'High昇格' : '初評価');
+    expect(sent[0]).toContain('[CVE-2026-1111](https://nvd.nist.gov/vuln/detail/CVE-2026-1111)');
     for (const table of [
       'digest_windows',
       'delivery_items',
@@ -601,22 +775,6 @@ it('High掲載後の同じ帯域での変更は再掲載しない', async () => 
     },
     boundary + 1000,
   );
-  await bot.tick(boundary + 21600000);
-  await drain(bot, boundary + 21600000);
-  expect(sent).toHaveLength(1);
-});
-it('まとめの品質が不足していた項目は合格後の次の期間で掲載する', async () => {
-  const { bot, sent } = harness();
-  const [id] = await bot.store.ingest(item, now);
-  await bot.tick(now);
-  await drain(bot, now);
-  const revision = (await bot.store.getRevision(id!))!;
-  const cached = (await bot.store.getSummary(revision))!;
-  await bot.store.saveSummary(revision, cached.summary, { valid: true, complete: false, reasons: ['incomplete'] }, now);
-  await bot.tick(boundary);
-  await drain(bot, boundary);
-  expect(sent).toEqual([]);
-  await bot.store.saveSummary(revision, cached.summary, { valid: true, complete: true, reasons: [] }, boundary + 1);
   await bot.tick(boundary + 21600000);
   await drain(bot, boundary + 21600000);
   expect(sent).toHaveLength(1);
@@ -756,7 +914,7 @@ it.each(['individual', 'digest'] as const)('送信中に更新された%s候補�
   // 応答待ちを終了してから検証し、失敗時も未解決Promiseをテスト外へ残さない。
   rejectFirst(new PublishError(mode === 'digest' ? 'rejected' : 'retry', 'definite_failure'));
   await running;
-  expect(pending?.state).toBe('deferred');
+  expect(pending?.state).toBe(mode === 'digest' ? 'done' : 'deferred');
   await bot.tick(sendingAt + 61000);
   await drain(bot, sendingAt + 61000);
   if (mode === 'digest') {
@@ -770,18 +928,25 @@ it.each(['individual', 'digest'] as const)('送信中に更新された%s候補�
   }
   expect((await bot.store.list('deliveries')).some((delivery) => delivery.state === 'sent')).toBe(true);
 });
-it('未解析のHighが鮮度期限を超えたら理由付きの保留ジョブを残す', async () => {
-  const { bot: original } = harness();
+it('鮮度期限を超えたHighは、解析せずに理由付きの保留配信として残す', async () => {
+  const { bot: original, sent } = harness();
   const bot = new Bot(original.env, { ...original.config, freshnessSeconds: 60 }, original.providers);
   await bot.store.ingest(item, now);
   await bot.tick(now);
-  const job = (await bot.store.list('jobs')).find((job) => job.type === 'analyze')!;
-  await bot.runJob(job.id, now + 61000);
-  expect(await bot.store.getJob(job.id)).toMatchObject({ state: 'held', error: 'publication_event_expired' });
+  await drain(bot, now);
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+  expect((await bot.store.list('jobs')).filter((job) => job.type === 'analyze')).toEqual([]);
   expect(await bot.store.list('summaries')).toEqual([]);
-  await bot.store.retryJob(job.id, now + 62000);
-  await bot.runJob(job.id, now + 62000);
-  expect(await bot.store.getJob(job.id)).toMatchObject({ state: 'held', error: 'publication_event_expired' });
+  expect(await bot.store.list('deliveries')).toMatchObject([
+    { mode: 'individual', state: 'held', error: 'publication_event_expired' },
+  ]);
+  await bot.tick(boundary + 21600000);
+  await drain(bot, boundary + 21600000);
+  expect(await bot.store.list('deliveries')).toMatchObject([
+    { mode: 'individual', state: 'held', error: 'publication_event_expired' },
+  ]);
+  expect(sent).toEqual([]);
 });
 it('個別方式のため停止した未送信まとめを再開時に配信する', async () => {
   const { bot, sent } = harness();
@@ -1027,7 +1192,15 @@ it('別方式で保留した解析ジョブを元の設定へ戻したら再評�
   const old = { ...item, publishedAt: now - 10 * 86400000, modifiedAt: now - 8 * 86400000 };
   await bot.store.ingest({ ...old, scores: [{ score: 6, version: '3.1', issuer: 'nvd' }] }, now);
   await bot.store.skipBefore(now, now);
-  await bot.store.ingest({ ...old, modifiedAt: now - 4 * 86400000, fetchedAt: now + 1000 }, now + 1000);
+  await bot.store.ingest(
+    {
+      ...old,
+      modifiedAt: now - 4 * 86400000,
+      fetchedAt: now + 1000,
+      scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }],
+    },
+    now + 1000,
+  );
   await bot.tick(now + 1000);
   const analysis = (await bot.store.list('jobs')).find((job) => job.type === 'analyze')!;
   const legacy = new Bot(
@@ -1044,7 +1217,7 @@ it('別方式で保留した解析ジョブを元の設定へ戻したら再評�
   await bot.tick(boundary);
   await drain(bot, boundary);
   expect(sent).toHaveLength(1);
-  expect(sent[0]).toContain('High昇格');
+  expect(sent[0]).toContain('[Critical]');
 });
 it.each([
   ['nvd', 9.8],
@@ -1137,24 +1310,6 @@ it('CVE関連の撤回中に要約が更新されても復旧した個別配信�
   expect(sent).toHaveLength(1);
   expect(sent[0]).toContain('CVE-2026-1111');
   expect((await bot.store.getDelivery(individual.id))?.state).toBe('sent');
-});
-it('同じHigh帯の根拠が元に戻っても現行要約を回復してまとめる', async () => {
-  const { bot, sent } = harness();
-  const revisions: string[] = [];
-  for (const [index, score] of [8, 8.1, 8].entries()) {
-    const at = now + index * 1000;
-    revisions.push(
-      (await bot.store.ingest({ ...item, modifiedAt: at, scores: [{ score, version: '3.1', issuer: 'nvd' }] }, at))[0]!,
-    );
-    await bot.tick(at);
-    await drain(bot, at);
-  }
-  expect(new Set(revisions).size).toBe(1);
-  await bot.tick(boundary);
-  await drain(bot, boundary);
-  expect(sent).toHaveLength(1);
-  expect(sent[0]).toContain('NVD Highまとめ');
-  expect(await bot.store.getSummary((await bot.store.getRevision(revisions[0]!))!)).not.toBeNull();
 });
 it('根拠の更新途中では要約や送信を進めず確定後に再開する', async () => {
   const { bot, sent } = harness();

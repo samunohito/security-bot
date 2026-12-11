@@ -13,24 +13,6 @@ function formatAction(summary: Summary): string {
   return summary.action ? `対策: ${escapeText(summary.action.text)}` : '';
 }
 
-/** 検証済みのHighを、概要・影響・対策を維持したまとめ用の項目に整形する。 */
-export function formatDigestEntry(intent: PostIntent, reason: string, score: number): string {
-  const summary = intent.summary;
-  const subject = escapeText(summary.subject?.text ?? intent.title);
-  const overview = summary.overview ? escapeText(summary.overview.text) : '概要: 未確認';
-
-  return [
-    `${intent.key}｜${escapeText(reason)}｜CVSS ${score}`,
-    overview === subject ? subject : `${subject}：${overview}`,
-    `影響: ${escapeText(summary.impact?.text ?? '未確認')}`,
-    formatAction(summary),
-    summary.uncertainties.length ? `未確認事項: ${escapeText(summary.uncertainties.join('／'))}` : '',
-    ...intent.sources,
-  ]
-    .filter(Boolean)
-    .join('\n');
-}
-
 /** 新規KEVのCVE・対象製品・対策を検証済み要約から整形する。 */
 export function formatKevDigestEntry(key: string, title: string, summary: Summary): string {
   return [

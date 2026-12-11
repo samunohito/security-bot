@@ -129,16 +129,6 @@ it('まとめの一項目の根拠が変わったら予約を拒否する', asyn
   await db.prepare('UPDATE revisions SET evidence_hash=? WHERE id=?').bind('changed', revision.id).run();
   expect(await store.reserveDelivery(delivery.id, target, now)).toBeNull();
 });
-it('まとめの品質が送信前に不合格になったら予約を拒否する', async () => {
-  const { store, target, revision, delivery } = await readyDigest();
-  await store.saveSummary(
-    revision,
-    { overview: null, impact: null, action: null, uncertainties: [] },
-    { valid: false, complete: true, reasons: ['contradiction'] },
-    now,
-  );
-  expect(await store.reserveDelivery(delivery.id, target, now)).toBeNull();
-});
 it('同じ期間の作成を繰り返してもまとめと所属を増やさない', async () => {
   const { store, window, member } = await readyDigest();
   await Promise.all(
@@ -172,15 +162,15 @@ it('旧方式でHighを個別掲載していてもスコアだけのCritical昇�
   await store.createDelivery('new-critical', 'main', critical!, false, now + 2000);
   expect((await store.list('deliveries')).map((delivery) => delivery.id)).toContain('new-critical');
 });
-it('不合格の解析を終えた候補が取得上限を占めず後続Highへ進む', async () => {
+it('不合格の解析を終えた候補が取得上限を占めず後続のCriticalへ進む', async () => {
   const targetConfig = loadConfig({
     ...config,
     targets: [{ id: 'main', baseUrl: 'https://social.example', tokenSecret: 'TOKEN', enabled: true }],
   });
   const store = new Store(db, targetConfig);
-  const [first] = await store.ingest({ ...item, scores: [{ score: 8, version: '3.1', issuer: 'nvd' }] }, now);
+  const [first] = await store.ingest({ ...item, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] }, now);
   const [second] = await store.ingest(
-    { ...item, id: '2', cves: ['CVE-2026-2222'], scores: [{ score: 8, version: '3.1', issuer: 'nvd' }] },
+    { ...item, id: '2', cves: ['CVE-2026-2222'], scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] },
     now + 1,
   );
   const revision = (await store.getRevision(first!))!;
@@ -196,16 +186,6 @@ it('不合格の解析を終えた候補が取得上限を占めず後続Highへ
   await db.prepare("UPDATE jobs SET state='done' WHERE id=?").bind(jobId).run();
   expect(await store.currentRevisions(1, 'policy')).toMatchObject([{ id: second }]);
   expect(await store.currentRevisions(1, 'changed-policy')).toMatchObject([{ id: first }]);
-});
-it('まとめの作成後に同じ根拠から要約が差し替わったら古い本文を予約しない', async () => {
-  const { store, target, revision, delivery } = await readyDigest();
-  await store.saveSummary(
-    revision,
-    { overview: { text: '改訂後の要約', evidence: [] }, impact: null, action: null, uncertainties: [] },
-    { valid: true, complete: true, reasons: [] },
-    now + 1,
-  );
-  expect(await store.reserveDelivery(delivery.id, target, now + 1)).toBeNull();
 });
 it('未掲載の導入時Highが降格後に再昇格したら新しいHigh通知を作る', async () => {
   const legacy = new Store(db);
@@ -235,11 +215,16 @@ it('過去Criticalの時刻が古くても新たなHigh昇格を候補として�
     { ...item, modifiedAt: now + 30, scores: [{ score: 8, version: '3.1', issuer: 'nvd' }] },
     now + 30,
   );
+  const highAt = await db
+    .prepare('SELECT high_at FROM publication_observations WHERE threat_key=?')
+    .bind('CVE-2026-1111')
+    .first<number>('high_at');
+  expect(highAt).toBe(now + 30);
   expect(await store.publications.decision((await store.getRevision(high!))!, 'main')).toMatchObject({
     route: 'digest',
-    eventAt: now + 30,
+    eventAt: highAt,
   });
-  expect(await store.currentRevisions(50, 'policy')).toMatchObject([{ id: high }]);
+  expect(await store.currentRevisions(50, 'policy')).toEqual([]);
 });
 it('同じ更新日時で未掲載Criticalに再昇格しても古いstale配信と衝突しない', async () => {
   const store = new Store(db, config);

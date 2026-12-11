@@ -851,6 +851,7 @@ export class Store {
       const targets = this.config!.targets.filter((target) => target.enabled || this.config!.dryRun).map(
         (target) => target.id,
       );
+      // NVD Highのまとめは要約を使わないため、PublicationStore.digestOnlyと同じ条件の版を解析候補から外す。
       return (
         await this.statement(
           `SELECT r.id,r.evidence_hash FROM revisions r JOIN threats t ON t.revision_id=r.id
@@ -860,7 +861,7 @@ export class Store {
             SELECT 1 FROM delivery_items i JOIN deliveries d ON d.id=i.delivery_id WHERE d.target_id=target.value AND i.threat_key=r.threat_key
             AND i.level>=CASE WHEN o.current_level=3 THEN 3 ELSE 2 END AND (d.state IN ('sent','sending','unknown') OR (d.state='ready' AND i.revision_id=r.id AND i.evidence_hash=r.evidence_hash AND EXISTS(SELECT 1 FROM summaries cs WHERE cs.revision_id=r.id AND cs.evidence_hash=r.evidence_hash)))))))
         AND EXISTS(SELECT 1 FROM json_each(?) target WHERE NOT EXISTS(SELECT 1 FROM deliveries d WHERE d.target_id=target.value AND d.revision_id=r.id AND (d.state IN ('sent','sending','unknown') OR (d.state='ready' AND EXISTS(SELECT 1 FROM delivery_items i WHERE i.delivery_id=d.id AND i.evidence_hash=r.evidence_hash) AND EXISTS(SELECT 1 FROM summaries cs WHERE cs.revision_id=r.id AND cs.evidence_hash=r.evidence_hash)))))
-        AND (r.priority<>2 OR o.nvd_only<>1 OR NOT EXISTS(SELECT 1 FROM summaries s WHERE s.revision_id=r.id AND s.evidence_hash=r.evidence_hash AND json_extract(s.validation,'$.valid')=1))
+        AND NOT (r.priority=2 AND COALESCE(o.nvd_only,0)=1 AND r.urgent=0 AND COALESCE(json_extract(r.snapshot,'$.rejected'),0)=0 AND r.kev_batch IS NULL)
         AND (? IS NULL OR NOT EXISTS(SELECT 1 FROM jobs j WHERE j.id='analyze:'||r.id||':'||r.evidence_hash||':'||? AND NOT (j.state='held' AND COALESCE(j.error,'')='analysis_policy_changed') AND NOT (j.state='done' AND NOT EXISTS(SELECT 1 FROM summaries cs WHERE cs.revision_id=r.id AND cs.evidence_hash=r.evidence_hash))))
         ORDER BY r.priority,COALESCE(CASE WHEN o.current_level=3 THEN o.critical_at ELSE o.high_at END,r.event_at),r.id LIMIT ?`,
           JSON.stringify(targets),
@@ -1278,7 +1279,7 @@ export class Store {
       this.statement(
         `UPDATE deliveries SET state='sending',lease_token=?,lease_until=?,reserved_day=?,updated_at=?,prepared=COALESCE(?,prepared) WHERE id=? AND target_id=? AND state='ready' AND available_at<=? AND NOT EXISTS(SELECT 1 FROM revisions cr WHERE cr.id=deliveries.revision_id AND COALESCE(deliveries.event_at,${eventTimeQuery('cr')})<${eventCutoffQuery}) AND (deliveries.mode<>'digest' OR (deliveries.event_at>=${eventCutoffQuery}
           AND CASE WHEN deliveries.kev_batch IS NOT NULL THEN (${kevDigestCurrentSql('?')})
-          ELSE (EXISTS(SELECT 1 FROM delivery_items i WHERE i.delivery_id=deliveries.id) AND NOT EXISTS(SELECT 1 FROM delivery_items i LEFT JOIN threats t ON t.key=i.threat_key LEFT JOIN revisions r ON r.id=t.revision_id LEFT JOIN publication_observations o ON o.threat_key=i.threat_key LEFT JOIN summaries s ON s.revision_id=r.id WHERE i.delivery_id=deliveries.id AND (r.id IS NULL OR r.id<>i.revision_id OR r.evidence_hash<>i.evidence_hash OR r.urgent=1 OR json_extract(r.snapshot,'$.rejected')=1 OR COALESCE(o.nvd_only,0)<>1 OR o.high_at IS NULL OR o.high_at<>i.event_at OR s.evidence_hash IS NULL OR s.evidence_hash<>i.evidence_hash OR i.summary_json IS NULL OR s.summary<>i.summary_json OR COALESCE(json_extract(s.validation,'$.valid'),0)<>1 OR (?=1 AND COALESCE(json_extract(s.validation,'$.complete'),0)<>1) OR (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores')) NOT BETWEEN 7 AND 8.999999 OR EXISTS(SELECT 1 FROM delivery_items other JOIN deliveries od ON od.id=other.delivery_id WHERE other.threat_key=i.threat_key AND other.level>=2 AND od.target_id=deliveries.target_id AND od.id<>deliveries.id AND od.state IN ('sent','sending','unknown')))))
+          ELSE (EXISTS(SELECT 1 FROM delivery_items i WHERE i.delivery_id=deliveries.id) AND NOT EXISTS(SELECT 1 FROM delivery_items i LEFT JOIN threats t ON t.key=i.threat_key LEFT JOIN revisions r ON r.id=t.revision_id LEFT JOIN publication_observations o ON o.threat_key=i.threat_key WHERE i.delivery_id=deliveries.id AND (r.id IS NULL OR r.id<>i.revision_id OR r.evidence_hash<>i.evidence_hash OR r.urgent=1 OR json_extract(r.snapshot,'$.rejected')=1 OR COALESCE(o.nvd_only,0)<>1 OR o.high_at IS NULL OR o.high_at<>i.event_at OR i.summary_json IS NOT NULL OR (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores')) NOT BETWEEN 7 AND 8.999999 OR EXISTS(SELECT 1 FROM delivery_items other JOIN deliveries od ON od.id=other.delivery_id WHERE other.threat_key=i.threat_key AND other.level>=2 AND od.target_id=deliveries.target_id AND od.id<>deliveries.id AND od.state IN ('sent','sending','unknown')))))
           END)) AND (? IS NULL OR EXISTS(SELECT 1 FROM revisions r JOIN threats t ON t.revision_id=r.id WHERE r.id=deliveries.revision_id AND r.evidence_hash=?)) AND (urgent=1 OR NOT EXISTS(SELECT 1 FROM deliveries u WHERE u.target_id=deliveries.target_id AND u.urgent=1 AND u.state='ready' AND u.available_at<=? AND EXISTS(SELECT 1 FROM quotas uq WHERE uq.target_id=u.target_id AND uq.day=? AND uq.bucket='urgent' AND uq.used<?))) AND (deliveries.urgent=1 OR ${leadingCriticalQuery('deliveries', '?')} OR NOT EXISTS(SELECT 1 FROM deliveries c WHERE c.target_id=deliveries.target_id AND c.id<>deliveries.id AND ${leadingCriticalQuery('c', '?')})) AND EXISTS(SELECT 1 FROM targets t WHERE t.id=? AND t.paused=0 AND t.active_delivery IS NULL AND (t.last_attempt_at IS NULL OR t.last_attempt_at<=?) AND (CASE WHEN deliveries.urgent=1 THEN t.last_urgent_at ELSE t.last_normal_at END IS NULL OR CASE WHEN deliveries.urgent=1 THEN t.last_urgent_at ELSE t.last_normal_at END<=? - CASE WHEN deliveries.urgent=1 THEN ? ELSE ? END)) AND EXISTS(SELECT 1 FROM quotas q WHERE q.target_id=? AND q.day=? AND q.bucket=CASE WHEN deliveries.urgent=1 THEN 'urgent' ELSE 'normal' END AND q.used<CASE WHEN deliveries.urgent=1 THEN ? ELSE ? END)`,
         token,
         now + 300000,
@@ -1288,7 +1289,6 @@ export class Store {
         id,
         target.id,
         now,
-        target.qualityGate.enabled ? 1 : 0,
         target.qualityGate.enabled ? 1 : 0,
         expectedEvidenceHash ?? null,
         expectedEvidenceHash ?? null,

@@ -18,6 +18,15 @@ describe('configuration', () => {
   it.each([0, 59, 1209601, 60.5])('不正なQueue保持期間%sを拒否する', (messageRetentionSeconds) => {
     expect(() => loadConfig({ queue: { messageRetentionSeconds } })).toThrow();
   });
+
+  it('NVD Highのまとめに載せる下限スコアは既定7で、8.9まで指定できる', () => {
+    expect(loadConfig().publishing.highDigestMinimumScore).toBe(7);
+    expect(loadConfig({ publishing: { highDigestMinimumScore: 8.9 } }).publishing.highDigestMinimumScore).toBe(8.9);
+  });
+
+  it.each([6.9, 9])('High帯の外にある下限スコア%sを拒否する', (highDigestMinimumScore) => {
+    expect(() => loadConfig({ publishing: { highDigestMinimumScore } })).toThrow();
+  });
   it('FakeのLLMと投稿先を実サービス用のモデル・接続先・Secretなしで検証する', () => {
     const config = loadConfig({ llm: { provider: 'fake' }, targets: [{ id: 'local', provider: 'fake' }] });
     expect(config.llm.provider).toBe('fake');

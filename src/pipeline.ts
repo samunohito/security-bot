@@ -23,8 +23,8 @@ import type { SourceProvider } from './sources/provider';
 import { fetchCveProducts, type AffectedProduct } from './sources/cve-record';
 import { Store, type Job, type Revision, type Delivery } from './store';
 import { digestWindow, kevBatch, severityLevel } from './publication';
-import { formatDigest, formatKevDigest } from './social/digest';
-import { formatDigestEntry, formatKevDigestEntry } from './social/format';
+import { formatHighDigest, formatKevDigest, type HighDigestItem } from './social/digest';
+import { formatKevDigestEntry } from './social/format';
 import { selectTags } from './social/tags';
 import type { DigestMember } from './publication-store';
 
@@ -58,6 +58,25 @@ class Deferred extends Error {
 
 const tomorrowUtc = (now: number) => Math.floor(now / 86400000) * 86400000 + 86400000;
 
+function parseProducts(json: string | null): AffectedProduct[] {
+  if (json === null) {
+    return [];
+  }
+
+  // 保存時に検証済みでも、壊れた行1つでまとめ全体の作成を止めないよう、配列でない値は製品名なしとして扱う。
+  try {
+    const value: unknown = JSON.parse(json);
+    return Array.isArray(value)
+      ? value.filter(
+          (product): product is AffectedProduct =>
+            typeof product?.vendor === 'string' && typeof product?.product === 'string',
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export class Bot {
   readonly store: Store;
   private llm: LlmProvider | undefined;
@@ -79,7 +98,12 @@ export class Bot {
         dryRun: this.config.dryRun,
         model: this.config.llm.model,
         llmProvider: this.config.llm.provider,
-        publishing: this.config.publishing,
+        // publishing全体を使うと、まとめの候補を絞るだけの下限スコアの変更でも全解析ジョブのキーが変わり、
+        // 待機中のジョブが作り直される。導入前と同じハッシュになるよう、キーの順序も従来の設定値に合わせる。
+        publishing: {
+          mode: this.config.publishing.mode,
+          digestIntervalSeconds: this.config.publishing.digestIntervalSeconds,
+        },
       }),
     );
   }
@@ -335,7 +359,7 @@ export class Bot {
           const hydrated = provider.hydrate ? await provider.hydrate(item) : item;
           for (const revisionId of await this.store.ingest(hydrated, now)) {
             const revision = await this.store.getRevision(revisionId);
-            if (revision) {
+            if (revision && !this.store.publications.digestOnly(revision)) {
               await this.store.enqueue(
                 await this.analyzeKey(revision.id, revision.evidence_hash),
                 'analyze',
@@ -527,6 +551,9 @@ export class Bot {
       !(await this.store.isCurrent(id)) ||
       (!this.store.publications.enabled && (await this.store.isBeforeCutoff(revision.snapshot.eventAt)))
     ) {
+      return;
+    }
+    if (this.store.publications.digestOnly(revision)) {
       return;
     }
 
@@ -930,29 +957,28 @@ export class Bot {
       ) {
         continue;
       }
-      // 検証済みHighは個別候補の上限とは別に取得し、既報の更新がまとめを圧迫しないようにする。
+      // Highは個別候補の上限とは別に取得し、既報の更新がまとめを圧迫しないようにする。
       const cutoff = await this.store.eventCutoff();
       const rows =
-        await this.env.DB.prepare(`SELECT r.*,s.summary,s.validation,o.high_at,o.high_reason FROM revisions r JOIN threats t ON t.revision_id=r.id
+        await this.env.DB.prepare(`SELECT r.*,o.high_at,o.high_reason,p.products FROM revisions r JOIN threats t ON t.revision_id=r.id
         JOIN publication_observations o ON o.threat_key=r.threat_key
-        JOIN summaries s ON s.revision_id=r.id AND s.evidence_hash=r.evidence_hash
+        LEFT JOIN cve_products p ON p.cve=r.threat_key
         WHERE o.nvd_only=1 AND o.high_at IS NOT NULL AND o.high_at<? AND r.priority=2 AND r.urgent=0
-        AND json_extract(r.snapshot,'$.rejected')=0 AND json_extract(s.validation,'$.valid')=1
-        AND (?=0 OR json_extract(s.validation,'$.complete')=1)
+        AND json_extract(r.snapshot,'$.rejected')=0 AND r.evidence_hash NOT LIKE 'updating:%'
+        AND (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores'))>=?
         AND NOT EXISTS(SELECT 1 FROM delivery_items i JOIN deliveries d ON d.id=i.delivery_id WHERE d.target_id=? AND i.threat_key=r.threat_key AND i.level>=2 AND (d.state IN ('sent','sending','unknown') OR (d.state IN ('ready','held','preview') AND i.revision_id=r.id AND i.evidence_hash=r.evidence_hash)))
         ORDER BY (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores')) DESC,o.high_at,r.threat_key`)
-          .bind(window.end, target.qualityGate.enabled ? 1 : 0, target.id)
+          .bind(window.end, this.config.publishing.highDigestMinimumScore, target.id)
           .all<
             Omit<Revision, 'snapshot'> & {
               snapshot: string;
-              summary: string;
-              validation: string;
               high_at: number;
               high_reason: string | null;
+              products: string | null;
             }
           >();
       const members = new Map<string, DigestMember>();
-      const entries: { id: string; text: string }[] = [];
+      const items: HighDigestItem[] = [];
       for (const row of rows.results) {
         const revision: Revision = { ...row, snapshot: JSON.parse(row.snapshot) as Revision['snapshot'] };
         const decision = {
@@ -974,36 +1000,18 @@ export class Bot {
           );
           continue;
         }
-        const summary = JSON.parse(row.summary) as Summary;
-        const intent: PostIntent = {
-          kind: 'new',
+
+        members.set(revision.id, { revision, decision });
+        items.push({
+          id: revision.id,
           key: revision.threat_key,
-          title: revision.snapshot.title,
-          severity: 'High',
-          summary: { ...summary, tags: [] },
-          sources: [...new Set(revision.snapshot.evidence.map((entry) => entry.url))].slice(0, 2),
-        };
-        const score = Math.max(...revision.snapshot.scores.map((value) => value.score));
-        const text = formatDigestEntry(intent, decision.reason, score);
-        try {
-          formatDigest([{ id: revision.id, text }], window, target.maxCharacters, rows.results.length);
-        } catch {
-          await this.store.createDelivery(
-            await digest(`${target.id}:${revision.id}`),
-            target.id,
-            revision.id,
-            false,
-            now,
-            'held',
-            'digest_item_too_long',
-            decision.eventAt,
-          );
-          continue;
-        }
-        members.set(revision.id, { revision, decision, summary });
-        entries.push({ id: revision.id, text });
+          score: Math.max(...revision.snapshot.scores.map((value) => value.score)),
+          detectedAt: decision.eventAt,
+          products: parseProducts(row.products),
+        });
       }
-      const pages = formatDigest(entries, window, target.maxCharacters).map((page) => ({
+
+      const pages = formatHighDigest(items, window, target.maxCharacters).map((page) => ({
         text: page.text,
         members: page.ids.map((id) => members.get(id)!),
       }));

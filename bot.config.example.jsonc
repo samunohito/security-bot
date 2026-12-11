@@ -45,8 +45,8 @@
       "id": "nvd",
       "kind": "nvd",
       "url": "https://services.nvd.nist.gov/rest/json/cves/2.0",
-      // 既定の情報源リストではNVDのみ7200秒。自分でsourcesを指定する場合は明示する。
-      "pollIntervalSeconds": 7200,
+      // 既定の情報源リストではNVDのみ1800秒。自分でsourcesを指定する場合は明示する。
+      "pollIntervalSeconds": 1800,
       // NVD APIキーを保持するSecretの名前（任意の文字列）。任意項目。未登録ならキーなしで取得する。
       // APIキーそのものは書かない。
       "apiKeySecret": "NVD_API_KEY"

@@ -140,7 +140,7 @@ export function loadConfig(input: unknown = {}, env: Environment = {}): Config {
       id: 'nvd',
       kind: 'nvd',
       url: 'https://services.nvd.nist.gov/rest/json/cves/2.0',
-      pollIntervalSeconds: 7200,
+      pollIntervalSeconds: 1800,
       apiKeySecret: 'NVD_API_KEY',
     },
   ];

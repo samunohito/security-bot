@@ -61,7 +61,7 @@ describe('configuration', () => {
   it('無料枠向けの保守的な既定値と情報源ごとの取得間隔を使う', () => {
     const config = loadConfig({}, {});
     expect(config.budget.maxCalls).toBe(20);
-    expect(config.sources.find((s) => s.id === 'nvd')?.pollIntervalSeconds).toBe(7200);
+    expect(config.sources.find((s) => s.id === 'nvd')?.pollIntervalSeconds).toBe(1800);
     expect(config.sources.find((s) => s.id === 'jvn')?.pollIntervalSeconds).toBe(900);
   });
 

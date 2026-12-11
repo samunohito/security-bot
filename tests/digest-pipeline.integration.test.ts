@@ -1363,6 +1363,23 @@ it('CVE関連の撤回中に要約が更新されても復旧した個別配信�
   expect(sent[0]).toContain('CVE-2026-1111');
   expect((await bot.store.getDelivery(individual.id))?.state).toBe('sent');
 });
+it('掲載前に同じHigh帯の根拠が元に戻ると、同じ版のまま1回だけまとめる', async () => {
+  const { bot, sent } = harness();
+  const revisions: string[] = [];
+  for (const [index, score] of [8, 8.1, 8].entries()) {
+    const at = now + index * 1000;
+    revisions.push(
+      (await bot.store.ingest({ ...item, modifiedAt: at, scores: [{ score, version: '3.1', issuer: 'nvd' }] }, at))[0]!,
+    );
+    await bot.tick(at);
+    await drain(bot, at);
+  }
+  expect(new Set(revisions).size).toBe(1);
+  await bot.tick(boundary);
+  await drain(bot, boundary);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toContain('NVD Highまとめ');
+});
 it('根拠の更新途中では要約や送信を進めず確定後に再開する', async () => {
   const { bot, sent } = harness();
   const [id] = await bot.store.ingest({ ...item, scores: [{ score: 9.8, version: '3.1', issuer: 'nvd' }] }, now);

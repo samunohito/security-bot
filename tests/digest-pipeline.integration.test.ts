@@ -928,7 +928,7 @@ it.each(['individual', 'digest'] as const)('送信中に更新された%s候補�
   }
   expect((await bot.store.list('deliveries')).some((delivery) => delivery.state === 'sent')).toBe(true);
 });
-it('鮮度期限を超えたHighは、解析せずに理由付きの保留配信として残す', async () => {
+it('鮮度期限を超えたHighは、解析せず配信の記録も作らない', async () => {
   const { bot: original, sent } = harness();
   const bot = new Bot(original.env, { ...original.config, freshnessSeconds: 60 }, original.providers);
   await bot.store.ingest(item, now);
@@ -938,16 +938,68 @@ it('鮮度期限を超えたHighは、解析せずに理由付きの保留配信
   await drain(bot, boundary);
   expect((await bot.store.list('jobs')).filter((job) => job.type === 'analyze')).toEqual([]);
   expect(await bot.store.list('summaries')).toEqual([]);
-  expect(await bot.store.list('deliveries')).toMatchObject([
-    { mode: 'individual', state: 'held', error: 'publication_event_expired' },
-  ]);
+  expect(await bot.store.list('deliveries')).toEqual([]);
   await bot.tick(boundary + 21600000);
   await drain(bot, boundary + 21600000);
-  expect(await bot.store.list('deliveries')).toMatchObject([
-    { mode: 'individual', state: 'held', error: 'publication_event_expired' },
-  ]);
+  expect(await bot.store.list('deliveries')).toEqual([]);
   expect(sent).toEqual([]);
 });
+it('鮮度期限切れ・cutoff前の未掲載Highが大量にあっても、鮮度内のHighだけをまとめて配信の記録を残さない', async () => {
+  const { bot: original } = harness();
+  const bot = new Bot(original.env, { ...original.config, freshnessSeconds: 86400 }, original.providers);
+  const hour = 3600000;
+  const high = (key: string, at: number) => ({
+    ...item,
+    id: key,
+    cves: [key],
+    url: `https://nvd.nist.gov/vuln/detail/${key}`,
+    publishedAt: at,
+    modifiedAt: at,
+  });
+  const expired = Array.from({ length: 300 }, (_, index) => `CVE-2026-${20000 + index}`);
+  const beforeCutoff = Array.from({ length: 5 }, (_, index) => `CVE-2026-${30000 + index}`);
+  const fresh = Array.from({ length: 3 }, (_, index) => `CVE-2026-${40000 + index}`);
+  for (const key of beforeCutoff) {
+    await bot.store.ingest(high(key, now), now);
+  }
+  await bot.store.skipBefore(now + hour, now + hour);
+  for (const [index, key] of expired.entries()) {
+    await bot.store.ingest(high(key, now + 2 * hour + index), now + 2 * hour + index);
+  }
+  for (const key of fresh) {
+    await bot.store.ingest(high(key, now + 6 * hour), now + 6 * hour);
+  }
+  const listedKeys = async () =>
+    (
+      await db
+        .prepare('SELECT DISTINCT threat_key FROM delivery_items ORDER BY threat_key')
+        .all<{ threat_key: string }>()
+    ).results;
+  const deliveredRevisionKeys = async () =>
+    (
+      await db
+        .prepare(
+          'SELECT DISTINCT r.threat_key FROM deliveries d JOIN revisions r ON r.id=d.revision_id ORDER BY r.threat_key',
+        )
+        .all<{ threat_key: string }>()
+    ).results;
+
+  const firstWindowEnd = boundary + 24 * hour;
+  await bot.tick(firstWindowEnd);
+  expect(await deliveredRevisionKeys()).toEqual([]);
+  expect((await bot.store.list('deliveries')).every((delivery) => delivery.mode === 'digest')).toBe(true);
+  expect(await listedKeys()).toEqual(fresh.map((key) => ({ threat_key: key })));
+  expect(
+    await db
+      .prepare('SELECT 1 AS found FROM digest_windows WHERE target_id=? AND window_end=?')
+      .bind('main', firstWindowEnd)
+      .first('found'),
+  ).toBe(1);
+
+  await bot.tick(firstWindowEnd + 6 * hour);
+  expect(await deliveredRevisionKeys()).toEqual([]);
+  expect(await listedKeys()).toEqual(fresh.map((key) => ({ threat_key: key })));
+}, 60000);
 it('個別方式のため停止した未送信まとめを再開時に配信する', async () => {
   const { bot, sent } = harness();
   await bot.store.ingest(item, now);

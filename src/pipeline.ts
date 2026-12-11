@@ -979,17 +979,19 @@ export class Bot {
         continue;
       }
       // Highは個別候補の上限とは別に取得し、既報の更新がまとめを圧迫しないようにする。
-      const cutoff = await this.store.eventCutoff();
+      // 鮮度切れ・cutoff前の検知を候補から外さず行ごとに記録すると、要約なしで溜まった大量のHighで
+      // 1回の定期実行が上限を超え、まとめも送信も進まなくなる。
+      const earliest = Math.max(await this.store.eventCutoff(), now - this.config.freshnessSeconds * 1000);
       const rows =
         await this.env.DB.prepare(`SELECT r.*,o.high_at,o.high_reason,p.products FROM revisions r JOIN threats t ON t.revision_id=r.id
         JOIN publication_observations o ON o.threat_key=r.threat_key
         LEFT JOIN cve_products p ON p.cve=r.threat_key
-        WHERE o.nvd_only=1 AND o.high_at IS NOT NULL AND o.high_at<? AND r.priority=2 AND r.urgent=0
+        WHERE o.nvd_only=1 AND o.high_at IS NOT NULL AND o.high_at>=? AND o.high_at<? AND r.priority=2 AND r.urgent=0
         AND json_extract(r.snapshot,'$.rejected')=0 AND r.evidence_hash NOT LIKE 'updating:%'
         AND (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores'))>=?
         AND NOT EXISTS(SELECT 1 FROM delivery_items i JOIN deliveries d ON d.id=i.delivery_id WHERE d.target_id=? AND i.threat_key=r.threat_key AND i.level>=2 AND (d.state IN ('sent','sending','unknown') OR (d.state IN ('ready','held','preview') AND i.revision_id=r.id AND i.evidence_hash=r.evidence_hash)))
         ORDER BY (SELECT MAX(json_extract(value,'$.score')) FROM json_each(r.snapshot,'$.scores')) DESC,o.high_at,r.threat_key`)
-          .bind(window.end, this.config.publishing.highDigestMinimumScore, target.id)
+          .bind(earliest, window.end, this.config.publishing.highDigestMinimumScore, target.id)
           .all<
             Omit<Revision, 'snapshot'> & {
               snapshot: string;
@@ -1008,20 +1010,6 @@ export class Bot {
           eventAt: row.high_at,
           reason: row.high_reason ?? 'High昇格',
         };
-        if (decision.eventAt < now - this.config.freshnessSeconds * 1000 || decision.eventAt < cutoff) {
-          await this.store.createDelivery(
-            await digest(`${target.id}:${revision.id}`),
-            target.id,
-            revision.id,
-            false,
-            now,
-            'held',
-            'publication_event_expired',
-            decision.eventAt,
-          );
-          continue;
-        }
-
         members.set(revision.id, { revision, decision });
         items.push({
           id: revision.id,

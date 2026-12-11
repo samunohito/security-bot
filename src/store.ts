@@ -31,8 +31,10 @@ const eventTimeQuery = (alias: string) =>
   `COALESCE((SELECT CASE WHEN o.nvd_only=1 AND COALESCE(json_extract(${alias}.snapshot,'$.rejected'),0)=0 THEN MAX(COALESCE(o.exploited_at,0),COALESCE(CASE WHEN o.current_level=3 THEN o.critical_at ELSE o.high_at END,0),COALESCE(json_extract(${alias}.snapshot,'$.eventAt'),${alias}.event_at)) END FROM publication_observations o WHERE o.threat_key=${alias}.threat_key),json_extract(${alias}.snapshot,'$.eventAt'),${alias}.event_at)`;
 
 // 通常枠で先に送るCriticalの個別配信。予約・候補の並び・再試行時刻で同じ定義を使い、判定のずれで順序を崩さない。
+// publishジョブが保留・失敗した配信は、readyのまま送信可能時刻が進まず、同じIDのジョブも再投入されない。
+// 配信の状態だけで判定すると、送られないCriticalが同じ投稿先の通常枠を止め続けるため、先行の対象から外す。
 const leadingCriticalQuery = (alias: string, now: string) =>
-  `(${alias}.mode='individual' AND ${alias}.urgent=0 AND ${alias}.state='ready' AND ${alias}.available_at<=${now} AND EXISTS(SELECT 1 FROM revisions lcr WHERE lcr.id=${alias}.revision_id AND lcr.priority=1))`;
+  `(${alias}.mode='individual' AND ${alias}.urgent=0 AND ${alias}.state='ready' AND ${alias}.available_at<=${now} AND EXISTS(SELECT 1 FROM revisions lcr WHERE lcr.id=${alias}.revision_id AND lcr.priority=1) AND NOT EXISTS(SELECT 1 FROM jobs lcj WHERE lcj.type='publish' AND lcj.state IN ('held','failed') AND json_extract(lcj.payload,'$.deliveryId')=${alias}.id))`;
 
 type ListedRows = {
   summaries: {

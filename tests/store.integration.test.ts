@@ -449,6 +449,14 @@ describe('durable work', () => {
     expect(await store.reserveDelivery('d-high', target, now)).not.toBeNull();
   });
 
+  it('publishジョブが保留になったCriticalは、ほかの通常配信を止めない', async () => {
+    await createHighAndLaterCritical();
+    await store.enqueue('publish-critical', 'publish', { deliveryId: 'd-critical' }, now);
+    await store.failJob((await store.claimJob('publish-critical', now))!, 'held', 'x', now);
+
+    expect(await store.reserveDelivery('d-high', target, now)).not.toBeNull();
+  });
+
   it('別の投稿先のCriticalは、この投稿先の通常配信を止めない', async () => {
     const { critical } = await createHighAndLaterCritical();
     await store.staleDelivery('d-critical', 'test', now);

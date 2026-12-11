@@ -55,6 +55,16 @@ function compareText(left: string, right: string): number {
   return left < right ? -1 : 1;
 }
 
+// 製品名はCNAが自由に書けるうえ、個別投稿と違って要約の出典・検品を通らずに載る。
+// 共通のescapeTextを強めると個別投稿・KEVのまとめの本文まで変わるため、まとめの名前だけで追加の無効化をする。
+function stripFormatCharacters(name: string): string {
+  return name.replace(/[\p{Cf}\p{Cc}]/gu, '');
+}
+
+function neutralizeName(name: string): string {
+  return escapeText(stripFormatCharacters(name)).replace(/:/g, ':\u200b');
+}
+
 function cveLink(key: string): string {
   return `[${key}](https://nvd.nist.gov/vuln/detail/${key})`;
 }
@@ -100,7 +110,7 @@ function formatProductLine(group: HighDigestGroup): string | undefined {
   const names = new Set<string>();
   for (const item of group.items) {
     for (const product of item.products) {
-      const name = escapeText(product.product);
+      const name = neutralizeName(product.product);
       if (product.vendor === group.vendor && name) {
         names.add(name);
       }
@@ -130,9 +140,9 @@ function countFittingLinks(items: HighDigestItem[], room: number): number {
 
 function truncateVendor(vendor: string, fits: (vendorText: string) => boolean): string {
   // エスケープ後の文字列を切ると記号とゼロ幅空白が離れて記法が有効になり得るため、元の文字列を切ってからエスケープする。
-  const chars = [...vendor];
+  const chars = [...stripFormatCharacters(vendor)];
   for (let length = chars.length - 1; length > 0; length -= 1) {
-    const vendorText = `${escapeText(chars.slice(0, length).join(''))}…`;
+    const vendorText = `${neutralizeName(chars.slice(0, length).join(''))}…`;
     if (fits(vendorText)) {
       return vendorText;
     }
@@ -169,7 +179,7 @@ export function formatHighDigest(
     while (remaining.length) {
       const used = page.blocks.reduce((total, block) => total + codePointLength(block) + 2, 0);
       const room = bodyLimit - used;
-      let heading = [title(escapeText(group.vendor)), productLine].filter((line) => line !== undefined);
+      let heading = [title(neutralizeName(group.vendor)), productLine].filter((line) => line !== undefined);
       let count = countFittingLinks(remaining, room - codePointLength(heading.join('\n')) - 1);
 
       if (!count && page.blocks.length) {
@@ -178,7 +188,7 @@ export function formatHighDigest(
         continue;
       }
       if (!count) {
-        heading = [title(escapeText(group.vendor))];
+        heading = [title(neutralizeName(group.vendor))];
         count = countFittingLinks(remaining, room - codePointLength(heading[0] ?? '') - 1);
       }
       if (!count) {

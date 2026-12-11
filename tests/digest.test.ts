@@ -133,7 +133,34 @@ describe('formatHighDigest', () => {
     expect(pages[0]?.ids).toEqual(['a']);
   });
 
-  it('ベンダー名と製品名の記法を無効化し、改行を1行にまとめる', () => {
+  it.each([
+    ['URL', 'https://evil.example'],
+    ['MFMリンク', '[x](https://evil.example)'],
+    ['カスタム絵文字', ':blobcat:'],
+    ['メンション', '@admin'],
+    ['ハッシュタグ', '#tag'],
+    ['U+202Eを含む名前', 'Evil\u202egnp.exe'],
+  ])(
+    'ベンダー名・製品名の%sを、リンク・絵文字・メンション・ハッシュタグ・表示順の反転として働かない形で載せる',
+    (_, name) => {
+      const pages = formatHighDigest(
+        [{ id: 'a', key: 'CVE-2026-0001', score: 8.8, detectedAt: 1, products: [{ vendor: name, product: name }] }],
+        window,
+        2000,
+      );
+      const text = pages.map((page) => page.text).join('\n');
+      const outsideNvdLinks = text.replace(/\]\(https:\/\/nvd\.nist\.gov\/vuln\/detail\/CVE-\d{4}-\d+\)/g, '');
+
+      expect(text).toContain(link('CVE-2026-0001'));
+      expect(outsideNvdLinks).not.toContain('://');
+      expect(text).not.toContain(':blobcat:');
+      expect(text).not.toContain('@admin');
+      expect(text).not.toContain('#tag');
+      expect(text).not.toContain('\u202e');
+    },
+  );
+
+  it('製品名の改行で行を分けない', () => {
     const pages = formatHighDigest(
       [
         {
@@ -141,18 +168,30 @@ describe('formatHighDigest', () => {
           key: 'CVE-2026-0001',
           score: 8.8,
           detectedAt: 1,
-          products: [{ vendor: '@admin', product: '[x](https://evil.example) **b**\nline2' }],
+          products: [{ vendor: 'Acme', product: 'Widget\nline2' }],
         },
       ],
       window,
       2000,
     );
-    const text = pages[0]?.text ?? '';
-    const productLine = text.split('\n').find((line) => line.includes('evil.example'));
+    const productLine = pages[0]?.text.split('\n').find((line) => line.startsWith('Widget'));
 
-    expect(text).toContain('@\u200badmin');
-    expect(text).not.toContain('[x](https://evil.example)');
     expect(productLine).toContain('line2');
+  });
+
+  it('無効化で増える文字も数え、コロンの多い名前でも上限内に収めてリンクを保つ', () => {
+    const vendor = ':'.repeat(80);
+    const products = ['A', 'B', 'C'].map((letter) => ({ vendor, product: `${letter}:`.repeat(40) }));
+    const pages = formatHighDigest(
+      [{ id: 'a', key: 'CVE-2026-123456', score: 8.8, detectedAt: 1, products }],
+      window,
+      200,
+    );
+
+    expect(pages).toHaveLength(1);
+    expect([...(pages[0]?.text ?? '')].length).toBeLessThanOrEqual(200);
+    expect(pages[0]?.text).toContain(link('CVE-2026-123456'));
+    expect(pages[0]?.ids).toEqual(['a']);
   });
 
   it('束はスコア・件数・名前の順、束の中はスコア・検知時刻・CVE番号の順に並べる', () => {

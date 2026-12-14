@@ -36,7 +36,8 @@ describe('LLMへ渡す根拠', () => {
       {
         async run(_model, input) {
           payload = input as Record<string, unknown>;
-          return { response: { overview: null, impact: null, action: null, uncertainties: [] } };
+          const overview = { text: '概要', evidence: [{ id: evidence.evidenceId, quote: '概要' }] };
+          return { response: { overview, impact: null, action: null, uncertainties: [] } };
         },
       },
       loadConfig().llm,
@@ -48,12 +49,37 @@ describe('LLMへ渡す根拠', () => {
     expect(payload.response_format).toMatchObject({
       type: 'json_schema',
       json_schema: {
-        required: expect.arrayContaining(['subject', 'actionKind', 'tags']),
+        required: expect.arrayContaining(['overview', 'subject', 'actionKind', 'tags']),
         properties: {
           tags: { maxItems: 6 },
         },
       },
     });
+  });
+
+  it('概要にnullを選べないJSON Schemaを説明付きで渡し、対策・影響はnullを選べるままにする', async () => {
+    let payload: { response_format?: { json_schema?: { properties?: Record<string, { anyOf?: unknown[] }> } } } = {};
+    const overview = { text: '概要', evidence: [{ id: evidence.evidenceId, quote: '概要' }] };
+    const provider = new WorkersAiProvider(
+      {
+        async run(_model, input) {
+          payload = input as typeof payload;
+          return { response: { overview, impact: null, action: null, uncertainties: [] } };
+        },
+      },
+      loadConfig().llm,
+    );
+    await provider.generateStructured(
+      { system: SUMMARY_SYSTEM, data: evidencePrompt(key, [evidence]) },
+      summaryCandidateSchema,
+    );
+
+    const properties = payload.response_format?.json_schema?.properties ?? {};
+    const allowsNull = (name: string) => JSON.stringify(properties[name]).includes('"type":"null"');
+    expect(allowsNull('overview')).toBe(false);
+    expect(JSON.stringify(properties.overview)).toContain('問題や出来事の短い見出し');
+    expect(allowsNull('impact')).toBe(true);
+    expect(allowsNull('action')).toBe(true);
   });
 
   it('長いナビゲーションより本文の概要と影響・対策を優先し、引用可能な抜粋を渡す', () => {

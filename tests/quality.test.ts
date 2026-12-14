@@ -127,6 +127,26 @@ describe('quality validation', () => {
     ).toBe(true);
   });
 
+  it('生成時は概要のない要約を拒否し、保存済みの概要のない旧要約は読める', () => {
+    expect(summaryCandidateSchema.safeParse({ ...base, overview: null }).success).toBe(false);
+    expect(summarySchema.safeParse({ ...base, overview: null }).success).toBe(true);
+  });
+
+  it('対策が不明でも、概要と影響があり未確認事項がなければ情報充足とする', () => {
+    const result = validateSummary({ ...base, action: null, actionKind: null }, evidence, 'CVE-2026-1111', {
+      requireActionKind: true,
+    });
+    expect(result).toMatchObject({ valid: true, complete: true });
+  });
+
+  it.each([
+    ['概要', { overview: null }],
+    ['影響', { impact: null }],
+    ['未確認事項の解消', { uncertainties: ['対象バージョン未確認'] }],
+  ])('%sが欠ければ、対策があっても情報充足としない', (_, change) => {
+    expect(validateSummary({ ...base, ...change }, evidence, 'CVE-2026-1111').complete).toBe(false);
+  });
+
   it('緩和方針の場合にのみ不完全な情報を許可する', () => {
     const summary = {
       overview: claim('Acmeに脆弱性', 'Acme 1.0 allows remote execution.'),

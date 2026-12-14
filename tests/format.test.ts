@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PostIntent, SummaryTag } from '../src/domain';
-import { formatPost } from '../src/social/format';
+import { formatKevDigestEntry, formatPost } from '../src/social/format';
 
 const claim = (text: string) => ({ text, evidence: [{ id: 'jvn:1', quote: text }] });
 const tag = (kind: SummaryTag['kind'], text: string): SummaryTag => ({ kind, ...claim(text) });
@@ -64,12 +64,24 @@ describe('投稿本文', () => {
     },
   );
 
-  it('対策自体が不明なら、分類から定型文や未提供の断定を補わない', () => {
+  it('CVEの対策自体が不明なら「対策: 未確認」と示し、分類から定型文や未提供の断定を補わない', () => {
     for (const actionKind of ['routine_update', 'unpatched', null, undefined] as const) {
       const text = formatPost({ ...intent, summary: { ...intent.summary, action: null, actionKind } });
-      expect(text).not.toContain('対策:');
+      expect(text).toContain('\n\n対策: 未確認\n\n出典:');
       expect(text).not.toContain('修正版未提供');
     }
+  });
+
+  it('CVEのない話題で対策が不明なら、対策の段落を出さない', () => {
+    const text = formatPost({ ...intent, key: 'jpcert:news-1', summary: { ...intent.summary, action: null } });
+    expect(text).not.toContain('対策:');
+  });
+
+  it('KEVまとめの項目でも、対策が不明なら「対策: 未確認」と示す', () => {
+    const summary = { ...intent.summary, action: null, actionKind: null };
+    expect(formatKevDigestEntry('CVE-2026-97860', intent.title, summary)).toBe(
+      'CVE-2026-97860｜ヤマハ YMS-VPN8／YMS-VPN8-CP\n対策: 未確認',
+    );
   });
 
   it.each(['update', 'correction'] as const)('更新・訂正の表示をCVEの有無によらず維持する: %s', (kind) => {

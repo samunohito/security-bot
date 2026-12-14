@@ -25,11 +25,12 @@ const tagSchema = z.discriminatedUnion('kind', [
   claimSchema.extend({ kind: z.literal('product'), text: z.string().regex(EXTRACTED_TAG_PATTERN) }),
 ]);
 
+const overviewDescription =
+  '問題や出来事の短い見出し。対象名はsubjectに分ける。CVSSなどが不明でも裏付ける本文があれば生成する。';
+
 export const summarySchema = z
   .object({
-    overview: claimSchema
-      .nullable()
-      .describe('問題や出来事の短い見出し。対象名はsubjectに分ける。CVSSなどが不明でも裏付ける本文があれば生成する。'),
+    overview: claimSchema.nullable().describe(overviewDescription),
     impact: claimSchema.nullable().describe('攻撃により起こる被害や影響。原文に記載がなければnull。'),
     action: claimSchema
       .nullable()
@@ -49,7 +50,12 @@ export const summarySchema = z
   .strict();
 
 // 生成時にも合計上限を渡す。後段の選別だけでは反復によるJSON切断とトークン消費を防げない。
-export const summaryCandidateSchema = summarySchema;
+// overviewを生成時だけnull不可にする。2026-12以降のWorkers AIのLlamaは、Schema先頭のnull可能な項目を
+// 根拠があってもほぼ常にnullにするため。保存済み要約やプレビューの読み込みは旧要約のためnullを許す。
+export const summaryCandidateSchema = summarySchema.extend({
+  // unwrap()はnullable側に付けた説明を引き継がないため、LLMへ渡す説明を付け直す。
+  overview: claimSchema.describe(overviewDescription),
+});
 
 export const verdictSchema = z
   .object({
@@ -132,7 +138,9 @@ export function validateSummary(
 
   return {
     valid: reasons.length === 0,
-    complete: Boolean(summary.overview && summary.impact && summary.action && summary.uncertainties.length === 0),
+    // 対策を充足条件に含めない。修正版のない脆弱性ほど対策がnullになり、読者に知らせるべき投稿が止まるため。
+    // 対策がない投稿には「対策: 未確認」と表示し、短縮で既存の対策を失う場合は投稿準備側で保留する。
+    complete: Boolean(summary.overview && summary.impact && summary.uncertainties.length === 0),
     reasons,
   };
 }

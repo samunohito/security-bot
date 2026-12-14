@@ -37,6 +37,8 @@ const claim = (text: string, quote: string) => ({
   text,
   evidence: [{ id: 'jvn:1', quote }],
 });
+// 生成用Schemaはoverviewをnull不可にしているため、対象外の項目にも引用照合で落ちる概要を返す。
+const unrelatedOverview = claim('対象外', '対象外');
 const summary = {
   overview: claim('Acmeに脆弱性', 'Acme 1.0 allows remote execution.'),
   impact: claim('Acme 1.0が対象', 'Acme 1.0'),
@@ -91,16 +93,25 @@ beforeEach(async () => {
   );
 });
 function harness(
-  options: { partial?: boolean; contradiction?: boolean; failure?: 'unknown' | 'auth'; dryRun?: boolean } = {},
+  options: {
+    partial?: boolean;
+    noAction?: boolean;
+    shortenWithoutAction?: boolean;
+    contradiction?: boolean;
+    failure?: 'unknown' | 'auth';
+    dryRun?: boolean;
+  } = {},
 ) {
   const sent: PostIntent[] = [],
     queue: string[] = [];
   const llm: LlmProvider = {
-    async generateStructured<T>(_request: unknown, schema: z.ZodType<T>) {
+    async generateStructured<T>(request: LlmRequest, schema: z.ZodType<T>) {
+      const dropAction = options.noAction || (options.shortenWithoutAction && request.system === SHORTEN_SYSTEM);
       const value = schema.safeParse(summary).success
         ? {
             ...summary,
             ...(options.partial ? { impact: null, action: null, actionKind: null } : {}),
+            ...(dropAction ? { action: null, actionKind: null } : {}),
           }
         : {
             supported: !options.contradiction,
@@ -127,6 +138,9 @@ function harness(
       llm,
       social: () => ({
         prepare(intent) {
+          if (options.shortenWithoutAction && intent.summary.action) {
+            throw new Error('post_too_long');
+          }
           sent.push(intent);
           return new UrlReferenceProvider(500).prepare(intent);
         },
@@ -252,7 +266,7 @@ describe('complete pipeline', () => {
           async generateStructured<T>(request: LlmRequest, schema: z.ZodType<T>) {
             if (z.object({ key: z.string() }).parse(request.data).key !== phpKey) {
               return {
-                value: schema.parse({ overview: null, impact: null, action: null, uncertainties: [] }),
+                value: schema.parse({ overview: unrelatedOverview, impact: null, action: null, uncertainties: [] }),
                 usage: { inputTokens: 100, outputTokens: 100 },
               };
             }
@@ -901,6 +915,30 @@ describe('complete pipeline', () => {
     expect(sent[0]?.summary.impact).toBeNull();
   });
 
+  it('対策だけが不明な要約は、厳格な品質ゲートの投稿先でも投稿する', async () => {
+    const { bot, store, sent } = harness({ noAction: true });
+    await store.ingest(item, now);
+    await bot.tick(now);
+    await processAll(bot, now);
+
+    const deliveries = await store.list('deliveries');
+    expect(deliveries.find((d) => d.target_id === 'main')?.state).toBe('sent');
+    expect(deliveries.find((d) => d.target_id === 'unsafe')?.state).toBe('sent');
+    expect(sent.every((intent) => intent.summary.action === null)).toBe(true);
+  });
+
+  it('短縮で元の対策が消えた要約は、厳格な品質ゲートの投稿先では保留する', async () => {
+    const { bot, store, sent } = harness({ shortenWithoutAction: true });
+    await store.ingest(item, now);
+    await bot.tick(now);
+    await processAll(bot, now);
+
+    const deliveries = await store.list('deliveries');
+    expect(deliveries.find((d) => d.target_id === 'main')?.state).toBe('held');
+    expect(deliveries.find((d) => d.target_id === 'unsafe')?.state).toBe('sent');
+    expect(sent).toHaveLength(1);
+  });
+
   it('矛盾する内容を両方のアカウントで保留する', async () => {
     const { bot, store } = harness({ contradiction: true });
     await store.ingest(item, now);
@@ -1379,7 +1417,7 @@ describe('management boundary', () => {
             const target = z.object({ key: z.string() }).parse(request.data).key;
             if (target !== key) {
               return {
-                value: schema.parse({ overview: null, impact: null, action: null, uncertainties: [] }),
+                value: schema.parse({ overview: unrelatedOverview, impact: null, action: null, uncertainties: [] }),
                 usage: { inputTokens: 100, outputTokens: 100 },
               };
             }

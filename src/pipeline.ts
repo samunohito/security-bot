@@ -784,7 +784,9 @@ export class Bot {
         await this.store.saveShortened(deliveryId, revision.evidence_hash, cached.summary, cached.validation);
       }
 
-      if (!cached.validation.valid || (strict && !cached.validation.complete)) {
+      // 対策は情報充足の条件ではないため、completeだけでは短縮で既存の対策を落とした要約を通してしまう。
+      const droppedAction = Boolean(intent.summary.action) && !cached.summary.action;
+      if (!cached.validation.valid || (strict && (!cached.validation.complete || droppedAction))) {
         throw new Error('shortened_summary_quality_gate');
       }
       return provider.prepare({ ...intent, summary: cached.summary });

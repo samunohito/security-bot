@@ -9,15 +9,20 @@ export function escapeText(text: string): string {
     .replace(/[@#$*`<>\[\]\\]/g, (s) => `${s}\u200b`);
 }
 
-function formatAction(summary: Summary): string {
-  return summary.action ? `対策: ${escapeText(summary.action.text)}` : '';
+// CVEの投稿では対策の有無を常に示す。段落ごと省くと、対策がないのか書き忘れなのかを読者が区別できない。
+function formatAction(summary: Summary, showUnknown: boolean): string {
+  if (summary.action) {
+    return `対策: ${escapeText(summary.action.text)}`;
+  }
+
+  return showUnknown ? '対策: 未確認' : '';
 }
 
 /** 新規KEVのCVE・対象製品・対策を検証済み要約から整形する。 */
 export function formatKevDigestEntry(key: string, title: string, summary: Summary): string {
   return [
     `${key}｜${escapeText(summary.subject?.text ?? title)}`,
-    formatAction(summary),
+    formatAction(summary, true),
     summary.uncertainties.length ? `未確認事項: ${escapeText(summary.uncertainties.join('／'))}` : '',
   ]
     .filter(Boolean)
@@ -46,7 +51,7 @@ export function formatPost(intent: PostIntent): string {
       : summary.impact
         ? escapeText(summary.impact.text)
         : '',
-    formatAction(summary),
+    formatAction(summary, hasCve),
     summary.uncertainties.length ? `未確認事項: ${escapeText(summary.uncertainties.join('／'))}` : '',
     `出典: ${intent.sources.join('\n')}`,
     formatHashtags(summary.tags ?? []),
